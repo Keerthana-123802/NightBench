@@ -1,4 +1,5 @@
 {
+  "type": "module",
   "dependencies": {
     "@future-agi/omega-core": "^1.5.0",
     "@future-agi/omega-memory": "^1.5.0",
