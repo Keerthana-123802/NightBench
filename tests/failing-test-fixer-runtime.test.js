@@ -76,6 +76,9 @@ test("composes repository inspection, isolated Tirion work, trusted tests, safe 
     const task = failingTask(repositoryPath);
     const result = await runtime.doWork(task);
     assert.equal(result.status, "staged");
+    const replay = await runtime.doWork(task);
+    assert.equal(replay.status, "failed");
+    assert.equal(calls.filter(({ type }) => type === "tirion").length, 1);
     assert.equal(result.branch.startsWith("nightbench/failing-test-1-"), true);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].request.cwd, calls[1].request.cwd);
@@ -84,7 +87,10 @@ test("composes repository inspection, isolated Tirion work, trusted tests, safe 
     assert.deepEqual(await runtime.proveStages(task), {
       status: "proven", reason: "target_change_staged", stagedPaths: ["tests/sample.test.js"],
     });
-    assert.match(await readFile(path.join(calls[0].request.cwd, "tests", "sample.test.js"), "utf8"), /fixed/);
+    const snapshot = await runtime.getStructuredChange(task, result);
+    await writeFile(path.join(calls[0].request.cwd, "tests", "sample.test.js"), "export const changedAfterInspection = true;\\n");
+    await assert.rejects(runtime.assertChangeUnchanged(task, result, snapshot), /worktree changed after Inspector snapshot/);
+    assert.match(await readFile(path.join(calls[0].request.cwd, "tests", "sample.test.js"), "utf8"), /changedAfterInspection/);
   });
 });
 

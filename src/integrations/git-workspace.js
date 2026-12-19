@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
-import { mkdir, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, realpath, readFile, writeFile, stat, open } from "node:fs/promises";
 import path from "node:path";
 
 const execFileAsync = promisify(execFile);
@@ -33,6 +33,17 @@ async function runGit(cwd, args) {
 
 function parseNulList(value) {
   return value.split("\0").filter(Boolean);
+}
+
+async function persistMetadata(metadataPath, metadata) {
+  const handle = await open(metadataPath, "r+");
+  try {
+    await handle.truncate(0);
+    await handle.writeFile(JSON.stringify(metadata));
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
 }
 
 function validateAllowedPaths(paths, configuredRoots) {
@@ -69,7 +80,6 @@ export function createGitWorkspace(configuration) {
 
   const repositorySetting = path.resolve(configuration.repositoryPath);
   const workspaceSetting = path.resolve(configuration.workspaceRoot);
-  const createdWorktrees = new Map();
   let initialized;
 
   async function initialize() {
@@ -99,7 +109,36 @@ export function createGitWorkspace(configuration) {
     if (!isWithin(actual, workspaceRoot) || actual !== resolved) throw new Error("workspacePath resolves outside configured workspaceRoot");
     const top = path.resolve((await runGit(actual, ["rev-parse", "--show-toplevel"])).trim());
     if (top !== actual) throw new Error("workspacePath must be the worktree root");
+    const { repositoryPath } = await initialize();
+    const commonDir = path.resolve(actual, (await runGit(actual, ["rev-parse", "--git-common-dir"])).trim());
+    const expectedCommonDir = path.join(repositoryPath, ".git");
+    if (commonDir !== expectedCommonDir) throw new Error("workspace belongs to a different repository");
     return actual;
+  }
+
+  async function metadataPathForWorkspace(workspacePath) {
+    const { workspaceRoot } = await initialize();
+    const name = path.basename(workspacePath);
+    return path.join(workspaceRoot, `.${name}.nightbench-owner.json`);
+  }
+
+  async function validateChangedFile(workspacePath, relativePath) {
+    normalizeRelative(relativePath, "Git path");
+    const absolute = path.resolve(workspacePath, ...relativePath.split("/"));
+    if (!isWithin(absolute, workspacePath)) throw new Error("changed path escapes worktree");
+    let current = workspacePath;
+    for (const component of relativePath.split("/")) {
+      current = path.join(current, component);
+      let info;
+      try { info = await lstat(current); } catch (error) {
+        if (error.code === "ENOENT") return;
+        throw error;
+      }
+      if (info.isSymbolicLink() || (info.isDirectory() && info.isSymbolicLink())) throw new Error("symlink or reparse point in changed path");
+      if (typeof info.isReparsePoint === "function" && info.isReparsePoint()) throw new Error("reparse point in changed path");
+      const actual = await realpath(current);
+      if (!isWithin(actual, workspacePath)) throw new Error("changed path resolves outside worktree");
+    }
   }
 
   async function changedPaths(workspacePath) {
@@ -110,10 +149,17 @@ export function createGitWorkspace(configuration) {
 
   async function requireOwnedWorkspace(workspacePath) {
     const actual = await validateWorkspace(workspacePath);
-    const ownership = createdWorktrees.get(actual);
-    if (!ownership) throw new Error("worktree was not created by this adapter");
+    const metadataPath = await metadataPathForWorkspace(actual);
+    const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+    const { repositoryPath, workspaceRoot } = await initialize();
     const branch = (await runGit(actual, ["branch", "--show-current"])).trim();
-    if (branch !== ownership.branch) throw new Error("worktree branch ownership check failed");
+    const expectedIdentity = typeof metadata.taskId === "string" && TASK_ID_PATTERN.test(metadata.taskId)
+      ? createHash("sha256").update(`${repositoryPath}\\0${metadata.taskId}`).digest("hex").slice(0, 20) : null;
+    if (metadata.version !== 1 || metadata.repositoryPath !== repositoryPath || metadata.workspacePath !== actual ||
+      metadata.branch !== branch || !expectedIdentity || actual !== path.join(workspaceRoot, `${metadata.taskId}-${expectedIdentity}`) ||
+      branch !== `nightbench/${metadata.taskId}-${expectedIdentity}` || !isWithin(actual, workspaceRoot)) {
+      throw new Error("worktree recovery metadata is invalid or ambiguous");
+    }
     if (PROTECTED_BRANCHES.has(branch)) throw new Error(`operations on ${branch} are prohibited`);
     return actual;
   }
@@ -152,14 +198,75 @@ export function createGitWorkspace(configuration) {
       if (request.repositoryPath && path.resolve(request.repositoryPath) !== repositoryPath) throw new Error("repositoryPath does not match configuration");
       if (request.workspaceRoot && path.resolve(request.workspaceRoot) !== path.resolve(configuration.workspaceRoot)) throw new Error("workspaceRoot does not match configuration");
       if (typeof request.taskId !== "string" || !TASK_ID_PATTERN.test(request.taskId)) throw new TypeError("taskId is invalid");
-      const branch = `nightbench/${request.taskId}-${randomUUID()}`;
-      const workspacePath = path.join(workspaceRoot, `${request.taskId}-${randomUUID()}`);
+      const identity = createHash("sha256").update(`${repositoryPath}\\0${request.taskId}`).digest("hex").slice(0, 20);
+      const branch = `nightbench/${request.taskId}-${identity}`;
+      const workspacePath = path.join(workspaceRoot, `${request.taskId}-${identity}`);
       if (!isWithin(workspacePath, workspaceRoot)) throw new Error("generated workspace path is unsafe");
       const currentBranch = (await runGit(repositoryPath, ["branch", "--show-current"])).trim();
       if (PROTECTED_BRANCHES.has(currentBranch)) throw new Error(`operations on ${currentBranch} are prohibited`);
+      const metadataPath = await metadataPathForWorkspace(workspacePath);
+      try {
+        const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+        if (metadata.version !== 1 || metadata.taskId !== request.taskId || metadata.repositoryPath !== repositoryPath ||
+          metadata.workspacePath !== workspacePath || metadata.branch !== branch) throw new Error("worktree recovery metadata mismatch");
+        await validateWorkspace(workspacePath);
+        const actualBranch = (await runGit(workspacePath, ["branch", "--show-current"])).trim();
+        if (actualBranch !== branch) throw new Error("worktree branch reconciliation failed");
+        return { path: workspacePath, branch };
+      } catch (error) {
+        if (error.code !== "ENOENT") throw new Error(`existing worktree or metadata requires reconciliation: ${error.message}`);
+      }
+      const branches = await runGit(repositoryPath, ["branch", "--list", branch]);
+      const worktrees = await runGit(repositoryPath, ["worktree", "list", "--porcelain"]);
+      if (branches.trim() || worktrees.includes(workspacePath)) throw new Error("orphaned branch/worktree requires reconciliation");
       await runGit(repositoryPath, ["worktree", "add", "-b", branch, workspacePath, "HEAD"]);
-      createdWorktrees.set(workspacePath, { branch, repositoryPath });
+      await writeFile(metadataPath, JSON.stringify({ version: 1, taskId: request.taskId, repositoryPath, workspacePath, branch, tirionState: "not_started" }), { flag: "wx" });
+      const metadataHandle = await open(metadataPath, "r+");
+      try { await metadataHandle.sync(); } finally { await metadataHandle.close(); }
       return { path: workspacePath, branch };
+    },
+
+    async getWorkspaceForTask(request = {}) {
+      const { repositoryPath, workspaceRoot } = await initialize();
+      if (typeof request.taskId !== "string" || !TASK_ID_PATTERN.test(request.taskId)) throw new TypeError("taskId is invalid");
+      const identity = createHash("sha256").update(`${repositoryPath}\\0${request.taskId}`).digest("hex").slice(0, 20);
+      const candidate = path.join(workspaceRoot, `${request.taskId}-${identity}`);
+      await requireOwnedWorkspace(candidate);
+      const metadata = JSON.parse(await readFile(await metadataPathForWorkspace(candidate), "utf8"));
+      if (metadata.taskId !== request.taskId) throw new Error("worktree task identity mismatch");
+      return { path: candidate, branch: metadata.branch };
+    },
+
+    async claimTirionInvocation(request = {}) {
+      const workspacePath = await requireOwnedWorkspace(request.workspacePath);
+      const metadataPath = await metadataPathForWorkspace(workspacePath);
+      const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+      if (metadata.taskId !== request.taskId || metadata.tirionState !== "not_started") {
+        throw new Error("Tirion invocation state is indeterminate; manual reconciliation required");
+      }
+      let claim;
+      try { claim = await open(`${metadataPath}.tirion-started`, "wx"); }
+      catch (error) {
+        if (error.code === "EEXIST") throw new Error("Tirion invocation may already have started; manual reconciliation required");
+        throw error;
+      }
+      try {
+        await claim.writeFile(JSON.stringify({ taskId: request.taskId, workspacePath, repositoryPath: metadata.repositoryPath }));
+        await claim.sync();
+      } finally { await claim.close(); }
+      metadata.tirionState = "invocation_started";
+      await persistMetadata(metadataPath, metadata);
+      return { claimed: true };
+    },
+
+    async completeTirionInvocation(request = {}) {
+      const workspacePath = await requireOwnedWorkspace(request.workspacePath);
+      const metadataPath = await metadataPathForWorkspace(workspacePath);
+      const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+      if (metadata.taskId !== request.taskId || metadata.tirionState !== "invocation_started") throw new Error("Tirion invocation journal state mismatch");
+      metadata.tirionState = "invocation_completed";
+      await persistMetadata(metadataPath, metadata);
+      return { recorded: true };
     },
 
     async inspectChanges(request = {}) {
@@ -167,6 +274,7 @@ export function createGitWorkspace(configuration) {
       const roots = validateAllowedPaths(request.allowedPaths ?? allowedRoots, allowedRoots);
       const paths = await changedPaths(workspacePath);
       if (paths.some((entry) => !pathAllowed(entry, roots))) throw new Error("changed path outside allowed roots");
+      for (const entry of paths) await validateChangedFile(workspacePath, entry);
       return paths;
     },
 
@@ -175,7 +283,44 @@ export function createGitWorkspace(configuration) {
       const roots = validateAllowedPaths(request.allowedPaths ?? allowedRoots, allowedRoots);
       const paths = await changedPaths(workspacePath);
       if (paths.some((entry) => !pathAllowed(entry, roots))) throw new Error("changed path outside allowed roots");
+      for (const entry of paths) await validateChangedFile(workspacePath, entry);
       return paths.length ? runGit(workspacePath, ["diff", "--no-ext-diff", "--no-renames", "HEAD", "--", ...paths]) : "";
+    },
+
+    async readStructuredChange(request = {}) {
+      const workspacePath = await requireOwnedWorkspace(request.workspacePath);
+      const roots = validateAllowedPaths(request.allowedPaths ?? allowedRoots, allowedRoots);
+      const paths = await changedPaths(workspacePath);
+      if (paths.some((entry) => !pathAllowed(entry, roots))) throw new Error("changed path outside allowed roots");
+      for (const entry of paths) await validateChangedFile(workspacePath, entry);
+      const diff = paths.length ? await runGit(workspacePath, ["diff", "--no-ext-diff", "--no-renames", "HEAD", "--", ...paths]) : "";
+      const files = [];
+      let current = null;
+      for (const line of diff.split("\n")) {
+        if (line.startsWith("diff --git ")) {
+          if (current) files.push(current);
+          current = { path: null, status: "modified", patch: line };
+        } else if (current) {
+          current.patch += "\n" + line;
+          if (line.startsWith("--- a/")) current.path = line.slice(6);
+          else if (line.startsWith("+++ b/")) current.path = line.slice(6);
+          else if (line === "+++ /dev/null") current.status = "deleted";
+          else if (line.startsWith("new file mode ")) current.status = "added";
+        }
+      }
+      if (current) files.push(current);
+      const byPath = new Map(files.filter((file) => file.path).map((file) => [file.path, file]));
+      return { files: await Promise.all(paths.map(async (filePath) => {
+        const file = byPath.get(filePath);
+        if (file && file.status !== "added") return file;
+        const absolute = path.resolve(workspacePath, ...filePath.split("/"));
+        const info = await stat(absolute);
+        if (!info.isFile() || info.size > (configuration.maxChangedFileBytes ?? 1_000_000)) throw new Error("added file is too large or unsupported");
+        const content = await readFile(absolute);
+        const text = content.toString("utf8");
+        if (content.includes(0) || !Buffer.from(text, "utf8").equals(content)) throw new Error("binary or invalid UTF-8 added files are unsupported");
+        return { ...(file ?? {}), path: filePath, status: "added", content: text };
+      })) };
     },
 
     async stageChanges(request = {}) {
@@ -183,6 +328,7 @@ export function createGitWorkspace(configuration) {
       const roots = validateAllowedPaths(request.allowedPaths ?? allowedRoots, allowedRoots);
       const paths = await changedPaths(workspacePath);
       if (paths.some((entry) => !pathAllowed(entry, roots))) throw new Error("changed path outside allowed roots");
+      for (const entry of paths) await validateChangedFile(workspacePath, entry);
       if (paths.length) await runGit(workspacePath, ["--literal-pathspecs", "add", "--", ...paths]);
       const stagedPaths = parseNulList(await runGit(workspacePath, ["diff", "--cached", "--name-only", "-z", "--no-renames"]));
       if (stagedPaths.some((entry) => !pathAllowed(entry, roots))) throw new Error("staged path outside allowed roots");
@@ -192,13 +338,14 @@ export function createGitWorkspace(configuration) {
     async cleanupWorkspace(request = {}) {
       if (typeof request.workspacePath !== "string") throw new TypeError("workspacePath must be configured");
       const requestedPath = path.resolve(request.workspacePath);
-      const registered = createdWorktrees.get(requestedPath);
-      if (!registered) throw new Error("worktree was not created by this adapter");
-      const workspacePath = await validateWorkspace(requestedPath);
+      const workspacePath = await requireOwnedWorkspace(requestedPath);
+      const ownership = JSON.parse(await readFile(await metadataPathForWorkspace(workspacePath), "utf8"));
+      if (ownership.tirionState !== "not_started") throw new Error("worktree retained because Tirion may have run; manual reconciliation required");
       const branch = (await runGit(workspacePath, ["branch", "--show-current"])).trim();
-      if (branch !== registered.branch || PROTECTED_BRANCHES.has(branch)) throw new Error("worktree branch ownership check failed");
-      await runGit(registered.repositoryPath, ["worktree", "remove", workspacePath]);
-      createdWorktrees.delete(workspacePath);
+      if (branch !== ownership.branch || PROTECTED_BRANCHES.has(branch)) throw new Error("worktree branch ownership check failed");
+      await runGit(ownership.repositoryPath, ["worktree", "remove", workspacePath]);
+      const { unlink } = await import("node:fs/promises");
+      await unlink(await metadataPathForWorkspace(workspacePath));
       return { removed: true, path: workspacePath, branch };
     },
   });

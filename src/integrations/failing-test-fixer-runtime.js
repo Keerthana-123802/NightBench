@@ -49,7 +49,6 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
     timeoutMs: configuration.timeoutMs,
     testCommands: configuration.testCommands.map((command) => ({ executable: command.executable, args: [...command.args] })),
   });
-  const workspacesByTask = new Map();
   const invokeTirion = injected.invokeTirion ?? runConfiguredExecutable;
   const runTest = injected.runTest ?? runConfiguredExecutable;
   if (typeof invokeTirion !== "function" || typeof runTest !== "function") {
@@ -59,9 +58,8 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
   const capabilities = {
     async inspectRepository(request = {}) {
       if (request.stagedOnly && request.taskId) {
-        const workspacePath = workspacesByTask.get(request.taskId);
-        if (!workspacePath) throw new Error("no owned workspace is registered for staged proof");
-        return gitWorkspace.inspectRepository({ ...request, workspacePath });
+        const workspace = await gitWorkspace.getWorkspaceForTask({ taskId: request.taskId });
+        return gitWorkspace.inspectRepository({ ...request, workspacePath: workspace.path });
       }
       const report = await gitWorkspace.inspectRepository(request);
       if (request.stagedOnly) return report;
@@ -71,9 +69,7 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
       return { ...report, tests: report.tests.map((result, index) => ({ ...result, path: testPaths[index] })) };
     },
     async prepareWorkspace(request) {
-      const workspace = await gitWorkspace.prepareWorkspace(request);
-      workspacesByTask.set(request.taskId, workspace.path);
-      return workspace;
+      return gitWorkspace.prepareWorkspace(request);
     },
     invokeTirion(request) {
       if (!isRecord(request) || request.executable !== configuration.tirionExecutable ||
@@ -94,17 +90,28 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
       return runTest({ executable: configured.executable, args: [...configured.args], cwd: request.cwd, timeoutMs: request.timeoutMs });
     },
     stageChanges: (request) => gitWorkspace.stageChanges(request),
+    claimTirionInvocation: (request) => gitWorkspace.claimTirionInvocation(request),
+    completeTirionInvocation: (request) => gitWorkspace.completeTirionInvocation(request),
   };
 
   const fixer = createFailingTestFixer(configuration, capabilities);
   return Object.freeze({
     ...fixer,
-    async cleanupWorkspace(request) {
-      const result = await gitWorkspace.cleanupWorkspace(request);
-      for (const [taskId, workspacePath] of workspacesByTask) {
-        if (workspacePath === result.path) workspacesByTask.delete(taskId);
+    maxChangedFiles: configuration.maxChangedFiles,
+    async getStructuredChange(task, worked) {
+      if (!isRecord(task) || !isRecord(worked) || typeof worked.workspacePath !== "string") {
+        throw new TypeError("Job 1 worktree evidence is unavailable");
       }
-      return result;
+      const change = await gitWorkspace.readStructuredChange({ workspacePath: worked.workspacePath, allowedPaths: configuration.allowedPaths });
+      return change;
+    },
+    async assertChangeUnchanged(task, worked, snapshot) {
+      const current = await gitWorkspace.readStructuredChange({ workspacePath: worked.workspacePath, allowedPaths: configuration.allowedPaths });
+      if (JSON.stringify(current) !== JSON.stringify(snapshot)) throw new Error("worktree changed after Inspector snapshot");
+      return true;
+    },
+    async cleanupWorkspace(request) {
+      return gitWorkspace.cleanupWorkspace(request);
     },
   });
 }

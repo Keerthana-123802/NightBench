@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -58,12 +58,10 @@ test("inspects configured test results and staged paths", async () => {
 test("creates unique isolated task worktrees, reads changes, stages allowed paths, and cleans only its worktree", async () => {
   await withRepository(async ({ repositoryPath, workspaceRoot }) => {
     const adapter = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
-    const [first, second] = await Promise.all([
-      adapter.prepareWorkspace({ repositoryPath, workspaceRoot, taskId: "task-1" }),
-      adapter.prepareWorkspace({ repositoryPath, workspaceRoot, taskId: "task-1" }),
-    ]);
-    assert.notEqual(first.path, second.path);
-    assert.notEqual(first.branch, second.branch);
+    const first = await adapter.prepareWorkspace({ repositoryPath, workspaceRoot, taskId: "task-1" });
+    const second = await adapter.prepareWorkspace({ repositoryPath, workspaceRoot, taskId: "task-1" });
+    assert.equal(first.path, second.path);
+    assert.equal(first.branch, second.branch);
     assert.match(first.branch, /^nightbench\/task-1-/);
     await writeFile(path.join(first.path, "tests", "sample.test.js"), "export const changed = true;\n");
     assert.deepEqual(await adapter.inspectChanges({ workspacePath: first.path, allowedPaths: ["tests"] }), ["tests/sample.test.js"]);
@@ -71,16 +69,67 @@ test("creates unique isolated task worktrees, reads changes, stages allowed path
     assert.deepEqual(await adapter.stageChanges({ workspacePath: first.path, allowedPaths: ["tests"] }), {
       staged: true, stagedPaths: ["tests/sample.test.js"],
     });
+    await writeFile(path.join(first.path, "tests", "new.test.js"), "export const added = true;\n");
+    const structured = await adapter.readStructuredChange({ workspacePath: first.path, allowedPaths: ["tests"] });
+    assert.deepEqual(structured.files.map(({ path: filePath, status }) => ({ path: filePath, status })), [
+      { path: "tests/new.test.js", status: "added" }, { path: "tests/sample.test.js", status: "modified" },
+    ]);
+    assert.equal(structured.files[0].content, "export const added = true;\n");
+    assert.ok(structured.files[0].content.length > 0);
+    await git(first.path, "add", "tests/new.test.js");
+    const stagedAdded = await adapter.readStructuredChange({ workspacePath: first.path, allowedPaths: ["tests"] });
+    assert.equal(stagedAdded.files.find((file) => file.path === "tests/new.test.js").content, "export const added = true;\n");
+    assert.match(structured.files[1].patch, /export const changed = true/);
     await assert.rejects(adapter.cleanupWorkspace({ workspacePath: first.path }), /modified or untracked/);
+    await git(first.path, "clean", "-fd");
     await git(first.path, "reset", "--hard", "HEAD");
     await assert.deepEqual(await adapter.cleanupWorkspace({ workspacePath: first.path }), {
       removed: true, path: first.path, branch: first.branch,
     });
     await assert.rejects(readFile(first.path), { code: "ENOENT" });
-    await assert.rejects(adapter.cleanupWorkspace({ workspacePath: second.path.replace(/task-1/, "other") }), /not created by this adapter/);
-    await adapter.cleanupWorkspace({ workspacePath: second.path });
+    await assert.rejects(adapter.cleanupWorkspace({ workspacePath: second.path }), /ENOENT|recovery metadata/);
     const branches = (await git(repositoryPath, "branch", "--list", "nightbench/*")).stdout;
     assert.match(branches, /nightbench\/task-1-/); // Cleanup leaves task branches intact.
+  });
+});
+
+test("rejects symlinked changed paths before reading or staging", async () => {
+  await withRepository(async ({ root, repositoryPath, workspaceRoot }) => {
+    const adapter = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
+    const workspace = await adapter.prepareWorkspace({ taskId: "symlink-task" });
+    const outside = path.join(root, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "escape.test.js"), "export {};\n");
+    await symlink(outside, path.join(workspace.path, "tests", "escape"), "junction");
+    await assert.rejects(adapter.readStructuredChange({ workspacePath: workspace.path, allowedPaths: ["tests"] }), /symlink|reparse|outside worktree/i);
+    await assert.rejects(adapter.stageChanges({ workspacePath: workspace.path, allowedPaths: ["tests"] }), /symlink|reparse|outside worktree/i);
+  });
+});
+
+test("durably fences a possibly-started Tirion invocation across adapter restarts", async () => {
+  await withRepository(async ({ repositoryPath, workspaceRoot }) => {
+    const first = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
+    const workspace = await first.prepareWorkspace({ taskId: "crash-replay" });
+    await first.claimTirionInvocation({ taskId: "crash-replay", workspacePath: workspace.path });
+    const restarted = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
+    await assert.rejects(restarted.claimTirionInvocation({ taskId: "crash-replay", workspacePath: workspace.path }), /may already have started|indeterminate/);
+    await assert.rejects(restarted.cleanupWorkspace({ workspacePath: workspace.path }), /Tirion may have run/);
+  });
+});
+
+test("recovers task worktree after adapter restart and rejects mismatched recovery identity", async () => {
+  await withRepository(async ({ repositoryPath, workspaceRoot }) => {
+    const first = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
+    const created = await first.prepareWorkspace({ taskId: "restart-task" });
+    const restarted = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
+    assert.deepEqual(await restarted.getWorkspaceForTask({ taskId: "restart-task" }), created);
+    await assert.rejects(restarted.getWorkspaceForTask({ taskId: "other-task" }), /recovery metadata|ENOENT/);
+    const metadataPath = path.join(workspaceRoot, `.${path.basename(created.path)}.nightbench-owner.json`);
+    const original = await readFile(metadataPath, "utf8");
+    await writeFile(metadataPath, JSON.stringify({ ...JSON.parse(original), branch: "nightbench/forged" }));
+    await assert.rejects(restarted.getWorkspaceForTask({ taskId: "restart-task" }), /metadata|branch/);
+    await writeFile(metadataPath, original);
+    await restarted.cleanupWorkspace({ workspacePath: created.path });
   });
 });
 
