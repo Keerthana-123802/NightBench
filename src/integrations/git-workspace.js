@@ -63,6 +63,9 @@ export function createGitWorkspace(configuration) {
     !Array.isArray(command.args) || command.args.some((arg) => typeof arg !== "string"))) {
     throw new TypeError("testCommands must contain configured executable/args");
   }
+  if (configuration.timeoutMs !== undefined && (!Number.isSafeInteger(configuration.timeoutMs) || configuration.timeoutMs < 1)) {
+    throw new TypeError("timeoutMs must be a positive safe integer");
+  }
 
   const repositorySetting = path.resolve(configuration.repositoryPath);
   const workspaceSetting = path.resolve(configuration.workspaceRoot);
@@ -119,13 +122,21 @@ export function createGitWorkspace(configuration) {
     async inspectRepository(request = {}) {
       const { repositoryPath } = await initialize();
       if (request.repositoryPath && path.resolve(request.repositoryPath) !== repositoryPath) throw new Error("repositoryPath does not match configuration");
+      if (request.stagedOnly && request.workspacePath) {
+        const workspacePath = await requireOwnedWorkspace(request.workspacePath);
+        const roots = validateAllowedPaths(request.allowedPaths ?? allowedRoots, allowedRoots);
+        const stagedPaths = parseNulList(await runGit(workspacePath, ["diff", "--cached", "--name-only", "-z", "--no-renames"]));
+        if (stagedPaths.some((entry) => !pathAllowed(entry, roots))) throw new Error("staged path outside allowed roots");
+        return { stagedPaths: [...new Set(stagedPaths)].sort() };
+      }
       const stagedPaths = parseNulList(await runGit(repositoryPath, ["diff", "--cached", "--name-only", "-z", "--no-renames"]));
       if (request.stagedOnly) return { stagedPaths };
       const tests = [];
       for (const command of configuration.testCommands) {
         try {
           const result = await execFileAsync(command.executable, [...command.args], {
-            cwd: repositoryPath, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+            cwd: repositoryPath, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+            ...(configuration.timeoutMs ? { timeout: configuration.timeoutMs } : {}), windowsHide: true,
           });
           tests.push({ command: command.executable, status: "passed", exitCode: result.code ?? 0 });
         } catch (error) {
