@@ -1,5 +1,6 @@
 import { createPlanner } from "../agents/planner.js";
 import { createWorker } from "../agents/worker.js";
+import { createDockerWorkerCapabilities } from "../integrations/failing-test-fixer-runtime.js";
 import { createInspector } from "../agents/inspector.js";
 import { createGatekeeper } from "../agents/gatekeeper.js";
 import { createReporter } from "../agents/reporter.js";
@@ -195,10 +196,11 @@ export function createNightBenchOrchestrator({
   ...options
 } = {}) {
   const capabilities = options.capabilities ?? {};
+  const workerCapabilities = capabilities.worker ?? createDockerWorkerCapabilities(workerConfiguration);
   const inspector = createInspector(inspectorPolicy);
   return createOrchestrator({ ...options,
     planner: createPlanner(plannerConfiguration),
-    worker: createWorker(workerConfiguration, capabilities.worker),
+    worker: createWorker(workerConfiguration, workerCapabilities),
     inspector,
     gatekeeper: createGatekeeper({ ...gatekeeperOptions, inspector, github: capabilities.github, sonarqube: capabilities.sonarqube }),
     reporter: createReporter(reporterOptions),

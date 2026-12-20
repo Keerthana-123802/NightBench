@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createFailingTestFixerRuntime } from "../src/integrations/failing-test-fixer-runtime.js";
+import { createDockerSandboxPolicy } from "../src/integrations/omega-docker-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -42,6 +43,7 @@ function configuration(repositoryPath, workspaceRoot) {
     testPaths: ["tests/sample.test.js"],
     testCommands: [{ executable: process.execPath, args: ["-e", "process.exit(7)"] }],
     tirionExecutable: "trusted-tirion",
+    dockerImage: "nightbench-worker:stable",
     timeoutMs: 10_000,
     maxChangedFiles: 10,
   };
@@ -119,6 +121,68 @@ test("fails closed for outside-root changes and protected branches", async () =>
     assert.equal(invocationCount, 0);
     assert.equal((await git(repositoryPath, "branch", "--show-current")).stdout.trim(), "develop");
   }, "develop");
+});
+
+test("constructs a restrictive Omega Docker policy with no network or inherited secrets", () => {
+  const policy = createDockerSandboxPolicy({ image: "nightbench-worker:stable", root: "/dedicated/task-worktree",
+    timeoutMs: 10_000, memory: "512m", cpus: 1 });
+  assert.equal(policy.mode, "docker");
+  assert.equal(policy.root, "/dedicated/task-worktree");
+  assert.equal(policy.network, "none");
+  assert.equal(policy.inheritEnv, false);
+  assert.deepEqual(policy.secretEnv, []);
+  assert.deepEqual(policy.env, {});
+  assert.equal(policy.memory, "512m");
+  assert.equal(policy.cpus, 1);
+  assert.equal(policy.timeoutMs, 10_000);
+});
+
+test("routes Tirion and verification commands through mocked Omega Docker sandboxes", async () => {
+  await withRepository(async ({ repositoryPath, workspaceRoot }) => {
+    const policies = [];
+    const runtime = createFailingTestFixerRuntime(configuration(repositoryPath, workspaceRoot), {
+      createSandbox: (options) => {
+        const policy = createDockerSandboxPolicy(options);
+        policies.push(policy);
+        assert.equal(policy.mode, "docker");
+        assert.equal(policy.network, "none");
+        assert.equal(policy.inheritEnv, false);
+        assert.equal(policy.secretEnv.length, 0);
+        return { mode: "docker", run: async ({ command, cwd }) => {
+          assert.equal(cwd, ".");
+          if (command === "trusted-tirion") {
+            await writeFile(path.join(policy.root, "tests", "sample.test.js"), "export const fixed = true;\\n");
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        } };
+      },
+    });
+    const result = await runtime.doWork(failingTask(repositoryPath));
+    assert.equal(result.status, "staged");
+    assert.equal(policies.length, 2);
+    assert.notEqual(policies[0].root, repositoryPath);
+    assert.equal(policies[0].root, policies[1].root);
+  });
+});
+
+test("fails closed when Docker is unavailable or a non-Docker sandbox is returned", async () => {
+  await withRepository(async ({ repositoryPath, workspaceRoot }) => {
+    const unavailable = createFailingTestFixerRuntime(configuration(repositoryPath, workspaceRoot), {
+      createSandbox: () => { throw new Error("Docker daemon unavailable"); },
+      runTest: async () => ({ exitCode: 0 }),
+    });
+    const result = await unavailable.doWork(failingTask(repositoryPath));
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "task_capability_failed");
+
+    const unsafe = createFailingTestFixerRuntime(configuration(repositoryPath, workspaceRoot), {
+      createSandbox: () => ({ mode: "local", run: async () => ({ exitCode: 0 }) }),
+      runTest: async () => ({ exitCode: 0 }),
+    });
+    const rejected = await unsafe.doWork({ ...failingTask(repositoryPath), taskId: "failing-test-2" });
+    assert.equal(rejected.status, "failed");
+    assert.equal(rejected.reason, "task_capability_failed");
+  });
 });
 
 test("rejects test-path mappings that are not explicitly allowed", async () => {

@@ -1,27 +1,11 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { createGitWorkspace } from "./git-workspace.js";
+import { createDockerSandbox, runInDockerSandbox } from "./omega-docker-sandbox.js";
 import { createFailingTestFixer } from "../jobs/failing-test-fixer.js";
 
-const execFileAsync = promisify(execFile);
 const TEST_PATH_PATTERN = /(^|\/)(test|tests|__tests__)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$/i;
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function runConfiguredExecutable({ executable, args, cwd, timeoutMs }) {
-  return execFileAsync(executable, [...args], {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: timeoutMs,
-    windowsHide: true,
-  }).then((result) => ({ exitCode: result.code ?? 0, stdout: result.stdout, stderr: result.stderr }))
-    .catch((error) => {
-      if (Number.isInteger(error.code)) return { exitCode: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" };
-      throw error;
-    });
 }
 
 function validateRuntimeConfiguration(configuration) {
@@ -39,7 +23,7 @@ function validateRuntimeConfiguration(configuration) {
   return configuration.testPaths;
 }
 
-/** Compose the local Git adapter and Job 1 with trusted process execution capabilities. */
+/** Compose local Git worktree management with Omega Docker execution for Job 1. */
 export function createFailingTestFixerRuntime(configuration, injected = {}) {
   const testPaths = validateRuntimeConfiguration(configuration);
   const gitWorkspace = createGitWorkspace({
@@ -49,8 +33,18 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
     timeoutMs: configuration.timeoutMs,
     testCommands: configuration.testCommands.map((command) => ({ executable: command.executable, args: [...command.args] })),
   });
-  const invokeTirion = injected.invokeTirion ?? runConfiguredExecutable;
-  const runTest = injected.runTest ?? runConfiguredExecutable;
+  const sandboxFactory = injected.createSandbox ?? createDockerSandbox;
+  const sandboxFor = (cwd, timeoutMs) => sandboxFactory({
+    image: configuration.dockerImage,
+    root: cwd,
+    timeoutMs,
+    memory: configuration.sandboxMemory ?? "512m",
+    cpus: configuration.sandboxCpus ?? 1,
+  });
+  const invokeTirion = injected.invokeTirion ?? (async ({ executable, args, cwd, timeoutMs }) =>
+    runInDockerSandbox({ sandbox: sandboxFor(cwd, timeoutMs), command: executable, args, cwd, timeoutMs }));
+  const runTest = injected.runTest ?? (async ({ executable, args, cwd, timeoutMs }) =>
+    runInDockerSandbox({ sandbox: sandboxFor(cwd, timeoutMs), command: executable, args, cwd, timeoutMs }));
   if (typeof invokeTirion !== "function" || typeof runTest !== "function") {
     throw new TypeError("injected Tirion and test capabilities must be functions");
   }
@@ -112,6 +106,40 @@ export function createFailingTestFixerRuntime(configuration, injected = {}) {
     },
     async cleanupWorkspace(request) {
       return gitWorkspace.cleanupWorkspace(request);
+    },
+  });
+}
+
+/** Trusted Worker adapters backed by Git worktrees and Omega DockerSandbox. */
+export function createDockerWorkerCapabilities(configuration, injected = {}) {
+  if (!isRecord(configuration) || typeof configuration.dockerImage !== "string" || !configuration.dockerImage.trim()) {
+    throw new TypeError("dockerImage must be configured for the Worker Docker sandbox");
+  }
+  const gitWorkspace = createGitWorkspace({
+    repositoryPath: configuration.repositoryPath,
+    workspaceRoot: configuration.workspaceRoot,
+    allowedPaths: [...configuration.allowedPaths],
+    timeoutMs: configuration.timeoutMs,
+    testCommands: configuration.testCommands.map((command) => ({ executable: command.executable, args: [...command.args] })),
+  });
+  const sandboxFactory = injected.createSandbox ?? createDockerSandbox;
+  const execute = injected.execute ?? (async (request) => runInDockerSandbox({
+    sandbox: sandboxFactory({ image: configuration.dockerImage, root: request.cwd, timeoutMs: request.timeoutMs,
+      memory: configuration.sandboxMemory ?? "512m", cpus: configuration.sandboxCpus ?? 1 }),
+    command: request.executable, args: request.args, cwd: request.cwd, timeoutMs: request.timeoutMs,
+  }));
+  return Object.freeze({
+    prepareWorkspace: (request) => gitWorkspace.prepareWorkspace(request),
+    invokeTirion: (request) => {
+      if (request.executable !== configuration.tirionExecutable) throw new Error("Tirion executable does not match trusted configuration");
+      return execute(request);
+    },
+    inspectChanges: (request) => gitWorkspace.inspectChanges(request),
+    runTest: (request) => {
+      const command = configuration.testCommands.find((item) => item.executable === request.executable &&
+        item.args.length === request.args.length && item.args.every((arg, index) => arg === request.args[index]));
+      if (!command) throw new Error("test invocation does not match trusted operator configuration");
+      return execute(request);
     },
   });
 }

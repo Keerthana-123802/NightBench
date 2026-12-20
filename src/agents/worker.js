@@ -95,7 +95,9 @@ export function createWorker(configuration, capabilities = {}) {
         workspace = await capabilities.prepareWorkspace({
           repositoryPath: trusted.repositoryPath,
           workspaceRoot: trusted.workspaceRoot,
+          taskId: task.taskId,
           branch: `nightbench/${task.taskId}`,
+          allowedPaths: [...trusted.allowedPaths],
           timeoutMs: trusted.timeoutMs,
         });
         if (!isRecord(workspace) || typeof workspace.path !== "string" || typeof workspace.branch !== "string" ||
