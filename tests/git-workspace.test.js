@@ -123,6 +123,13 @@ test("recovers task worktree after adapter restart and rejects mismatched recove
     const created = await first.prepareWorkspace({ taskId: "restart-task" });
     const restarted = createGitWorkspace(adapterConfig(repositoryPath, workspaceRoot));
     assert.deepEqual(await restarted.getWorkspaceForTask({ taskId: "restart-task" }), created);
+    const metadata = await restarted.getWorkspaceMetadataForTask({ taskId: "restart-task" });
+    assert.equal(metadata.taskId, "restart-task");
+    assert.equal(metadata.path, created.path);
+    assert.equal(metadata.branch, created.branch);
+    assert.equal(metadata.baseRef, "HEAD");
+    assert.match(metadata.baseSha, /^[0-9a-f]{40,64}$/i);
+    assert.equal(metadata.repositoryPath, repositoryPath);
     await assert.rejects(restarted.getWorkspaceForTask({ taskId: "other-task" }), /recovery metadata|ENOENT/);
     const metadataPath = path.join(workspaceRoot, `.${path.basename(created.path)}.nightbench-owner.json`);
     const original = await readFile(metadataPath, "utf8");

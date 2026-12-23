@@ -24,6 +24,10 @@ function adapters(overrides = {}) {
   };
 }
 
+test("requires at least one trusted verification command before Worker creation", () => {
+  assert.throws(() => createWorker({ ...configuration, testCommands: [] }, adapters()), /testCommands must be a non-empty array/);
+});
+
 test("rejects invalid tasks and tasks outside trusted path policy", async () => {
   const worker = createWorker(configuration, adapters());
   assert.equal((await worker.run({ ...task, reason: "untrusted" })).status, "rejected");
@@ -78,6 +82,7 @@ test("returns successful work as pending Inspector, never as merged or approved"
   assert.equal(result.status, "pending_inspection");
   assert.equal(result.reason, "inspector_required");
   assert.equal(result.branch, "nightbench/task-1");
+  assert.equal(result.workspacePath, "C:/trusted/worktrees/task-1");
   assert.deepEqual(result.changedFiles, ["src/feature.js"]);
   assert.deepEqual(result.tests.map(({ status }) => status), ["passed"]);
 });

@@ -30,7 +30,8 @@ async function fixture(run, { files = [{ path: "tests/sample.test.js", status: "
   const inspector = { inspect: (...args) => { order.push("inspector"); return policyInspector.inspect(...args); } };
   const github = {
     getBranch: async () => ({ exists: false }), findPullRequest: async () => ({ exists: false }),
-    createBranch: async () => { order.push("gatekeeper"); }, pushBranch: async () => {},
+    createBranch: async () => { order.push("gatekeeper"); },
+    pushBranch: async ({ branch }) => ({ published: true, branch, commitSha: "a".repeat(40) }),
     createPullRequest: async () => ({ id: 1 }), waitForRequiredChecks: async () => [{ name: "unit", status: "passed" }],
   };
   const gatekeeper = createGatekeeper({ github, sonarqube: { waitForQualityGate: async () => ({ status: "PASSED", verified: true }) }, inspector, requiredChecks: ["unit"] });

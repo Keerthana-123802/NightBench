@@ -32,10 +32,10 @@ function validateConfiguration(configuration) {
   }
   const allowedPaths = configuration.allowedPaths.map((item, index) => normalizePath(item, `allowedPaths[${index}]`));
   if (new Set(allowedPaths).size !== allowedPaths.length) throw new TypeError("allowedPaths must not contain duplicates");
-  if (!Array.isArray(configuration.testCommands) || configuration.testCommands.some((command) =>
+  if (!Array.isArray(configuration.testCommands) || !configuration.testCommands.length || configuration.testCommands.some((command) =>
     !isRecord(command) || typeof command.executable !== "string" || !command.executable.trim() ||
     !Array.isArray(command.args) || command.args.some((arg) => typeof arg !== "string"))) {
-    throw new TypeError("testCommands must be trusted executable/args configurations");
+    throw new TypeError("testCommands must be a non-empty array of trusted executable/args configurations");
   }
   if (!Number.isSafeInteger(configuration.timeoutMs) || configuration.timeoutMs < 1) {
     throw new TypeError("timeoutMs must be a positive safe integer");
@@ -83,7 +83,7 @@ export function createWorker(configuration, capabilities = {}) {
   return Object.freeze({
     async run(task) {
       const base = { taskId: isRecord(task) && typeof task.taskId === "string" ? task.taskId : null,
-        branch: null, changedFiles: [], tests: [], status: "rejected", reason: null };
+        branch: null, workspacePath: null, changedFiles: [], tests: [], status: "rejected", reason: null };
       if (!validateTask(task, trusted)) return { ...base, reason: "invalid_or_unapproved_planner_task" };
 
       const required = ["prepareWorkspace", "invokeTirion", "inspectChanges", "runTest"];
@@ -109,7 +109,7 @@ export function createWorker(configuration, capabilities = {}) {
           timeoutMs: trusted.timeoutMs,
         });
         if (!isRecord(invocation) || invocation.exitCode !== 0) {
-          return { ...base, branch: workspace.branch, status: "failed", reason: "tirion_failed",
+          return { ...base, branch: workspace.branch, workspacePath: workspace.path, status: "failed", reason: "tirion_failed",
             tirion: isRecord(invocation) ? { exitCode: invocation.exitCode ?? null } : null };
         }
         const changes = await capabilities.inspectChanges({ workspacePath: workspace.path, allowedPaths: trusted.allowedPaths });
@@ -118,7 +118,7 @@ export function createWorker(configuration, capabilities = {}) {
             try { return !withinAllowedPaths(normalizePath(file, "changed file"), trusted.allowedPaths); }
             catch { return true; }
           })) {
-          return { ...base, branch: workspace.branch, status: "rejected", reason: "changed_paths_outside_policy" };
+          return { ...base, branch: workspace.branch, workspacePath: workspace.path, status: "rejected", reason: "changed_paths_outside_policy" };
         }
         const tests = [];
         for (const command of trusted.testCommands) {
@@ -127,13 +127,13 @@ export function createWorker(configuration, capabilities = {}) {
             exitCode: isRecord(result) && Number.isInteger(result.exitCode) ? result.exitCode : null,
             status: isRecord(result) && result.exitCode === 0 ? "passed" : "failed" };
           tests.push(record);
-          if (record.status === "failed") return { ...base, branch: workspace.branch,
+          if (record.status === "failed") return { ...base, branch: workspace.branch, workspacePath: workspace.path,
             changedFiles: changes, tests, status: "failed", reason: "tests_failed" };
         }
-        return { ...base, branch: workspace.branch, changedFiles: changes, tests,
+        return { ...base, branch: workspace.branch, workspacePath: workspace.path, changedFiles: changes, tests,
           status: "pending_inspection", reason: "inspector_required" };
       } catch (error) {
-        return { ...base, branch: workspace?.branch ?? null, status: "failed",
+        return { ...base, branch: workspace?.branch ?? null, workspacePath: workspace?.path ?? null, status: "failed",
           reason: "worker_capability_failed", error: error instanceof Error ? error.message : String(error) };
       }
     },
