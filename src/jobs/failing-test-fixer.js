@@ -19,6 +19,10 @@ function withinAllowedPaths(path, roots) {
   return roots.some((root) => path === root || path.startsWith(`${root}/`));
 }
 
+function compareStrings(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function validateConfiguration(configuration) {
   if (!isRecord(configuration)) throw new TypeError("configuration must be an object");
   for (const name of ["repositoryPath", "workspaceRoot", "tirionExecutable"]) {
@@ -53,7 +57,8 @@ function requiredCapabilities(capabilities) {
 function safeTestPath(value, allowedPaths) {
   try {
     const path = normalizePath(value, "test path");
-    return withinAllowedPaths(path, allowedPaths) && /(^|\/)(test|tests|__tests__)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$/i.test(path)
+    return withinAllowedPaths(path, allowedPaths) &&
+      /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:\.(?:test|spec)\.[cm]?[jt]sx?$)/i.test(path)
       ? path : null;
   } catch {
     return null;
@@ -84,7 +89,8 @@ export function createFailingTestFixer(configuration, capabilities = {}) {
       if (!isRecord(report) || !Array.isArray(report.tests)) return { status: "rejected", reason: "invalid_inspection_result", tasks: [] };
       const paths = [...new Set(report.tests.filter((item) => isRecord(item) &&
         (item.status === "failed" || (Number.isInteger(item.exitCode) && item.exitCode !== 0)))
-        .map((item) => safeTestPath(item.path, trusted.allowedPaths)).filter(Boolean))].sort();
+        .map((item) => safeTestPath(item.path, trusted.allowedPaths)).filter(Boolean))]
+        .sort(compareStrings);
       return { status: "ready", tasks: paths.map((path, index) => ({
         taskId: `failing-test-${index + 1}`,
         jobType: "failing_test_fixer",
@@ -164,7 +170,7 @@ export function createFailingTestFixer(configuration, capabilities = {}) {
         const valid = stagedPaths.map((item) => safeTestPath(item, trusted.allowedPaths)).filter(Boolean);
         if (!valid.includes(path)) return { status: "failed", reason: "target_change_not_staged" };
         if (stagedPaths.some((item) => !safeTestPath(item, trusted.allowedPaths))) return { status: "rejected", reason: "staged_path_outside_policy" };
-        return { status: "proven", reason: "target_change_staged", stagedPaths: valid.sort() };
+        return { status: "proven", reason: "target_change_staged", stagedPaths: [...valid].sort(compareStrings) };
       } catch {
         return { status: "failed", reason: "staging_inspection_failed" };
       }

@@ -382,6 +382,55 @@ export function createGatekeeper({
         qualityGate: verification.qualityGate,
       };
     },
+
+    async authorizeTriage(proposal, evidence) {
+      const base = {
+        status: "rejected",
+        decision: null,
+        reason: null,
+      };
+      if (!isRecord(proposal) ||
+        !isRecord(proposal.task) ||
+        !isRecord(proposal.triage) ||
+        proposal.triage.status !== "triaged" ||
+        typeof proposal.task.taskId !== "string" ||
+        proposal.task.jobType !== "github_issue_triage" ||
+        typeof inspector?.inspectTriage !== "function") {
+        return {
+          ...base,
+          reason: "triage_inspector_unavailable",
+        };
+      }
+
+      let inspection;
+      try {
+        inspection = await inspector.inspectTriage(
+          proposal.task,
+          proposal.triage,
+          evidence
+        );
+      } catch {
+        return {
+          ...base,
+          reason: "triage_inspector_failed",
+        };
+      }
+
+      if (!validInspection(inspection)) {
+        return {
+          ...base,
+          reason: "triage_inspector_approval_required",
+        };
+      }
+
+      return {
+        status: "authorized_advisory",
+        decision: "authorized_advisory",
+        reason: "triage_inspector_and_gatekeeper_approved",
+        taskId: proposal.task.taskId,
+        inspection,
+      };
+    },
   });
 }
 

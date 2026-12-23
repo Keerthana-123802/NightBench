@@ -153,5 +153,6 @@ test("journal records persist across separate Node processes", async () => {
       "--input-type=module", "-e", readScript, filePath, dataDirectory,
       startedRecord.idempotencyKey, savedRecord,
     ]);
+    assert.equal(JSON.parse(savedRecord).idempotencyKey, startedRecord.idempotencyKey);
   });
 });

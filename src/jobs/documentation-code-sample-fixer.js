@@ -29,6 +29,10 @@ function taskIdFor(pathname, kind, line, value) {
   return `docfix-${hash}`;
 }
 
+function compareStrings(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function markdownLinks(content) {
   const result = [];
   const withoutCode = content.replace(/^```[\s\S]*?^```[ \t]*$/gm, (block) => block.replace(/[^\n]/g, " "));
@@ -45,9 +49,26 @@ function markdownLinks(content) {
 
 function codeSamples(content) {
   const result = [];
-  const expression = /^```([A-Za-z0-9_+-]*)[^\S\r\n]*\r?\n([\s\S]*?)^```[ \t]*$/gm;
-  for (const match of content.matchAll(expression)) {
-    result.push({ language: match[1].toLowerCase(), code: match[2], line: content.slice(0, match.index).split("\n").length });
+  const lines = content.split(/\r?\n/);
+  let opening = null;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!opening) {
+      const match = /^```([A-Za-z0-9_+-]*)[ \t]*$/.exec(line);
+      if (match) opening = { language: match[1].toLowerCase(), line: index + 1, code: [] };
+      continue;
+    }
+    if (/^```[ \t]*$/.test(line)) {
+      result.push({
+        language: opening.language,
+        code: opening.code.join("\n"),
+        line: opening.line,
+      });
+      opening = null;
+    } else {
+      opening.code.push(line);
+    }
   }
   return result;
 }
@@ -95,7 +116,8 @@ export function createDocumentationCodeSampleFixer(configuration = {}, capabilit
     }
     const allPaths = new Set(files.map(({ path: filename }) => filename));
     const tasks = [];
-    for (const file of files.sort((a, b) => a.path.localeCompare(b.path))) {
+    for (const file of files.sort((left, right) =>
+      compareStrings(left.path, right.path))) {
       for (const link of markdownLinks(file.content)) {
         const target = path.posix.normalize(path.posix.join(path.posix.dirname(file.path), decodeURIComponent(link.clean)));
         if (target === ".." || target.startsWith("../") || !within(target, allowedPaths) || allPaths.has(target)) continue;
@@ -175,7 +197,7 @@ export function createDocumentationCodeSampleFixer(configuration = {}, capabilit
         const result = await capabilities.inspectStagedPaths({ taskId: task.taskId, path: task.path, allowedPaths: [...allowedPaths] });
         if (!isRecord(result) || !Array.isArray(result.stagedPaths)) return { status: "failed", reason: "invalid_staged_path_report" };
         if (result.stagedPaths.some((entry) => typeof entry !== "string" || !within(entry, allowedPaths))) return { status: "rejected", reason: "staged_path_outside_policy" };
-        return result.stagedPaths.includes(task.path) ? { status: "proven", reason: "documentation_change_staged", stagedPaths: [...new Set(result.stagedPaths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) } :
+        return result.stagedPaths.includes(task.path) ? { status: "proven", reason: "documentation_change_staged", stagedPaths: [...new Set(result.stagedPaths)].sort(compareStrings) } :
           { status: "failed", reason: "documentation_change_not_staged" };
       } catch { return { status: "failed", reason: "staged_path_inspection_failed" }; }
     },

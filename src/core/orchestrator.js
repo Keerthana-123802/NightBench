@@ -158,17 +158,68 @@ export function createOrchestrator({
       for (const task of selected) {
         const job2 = task.jobType === "github_issue_triage";
         if (job2) {
-          const stepId = `job2-${task.taskId}`;
+          const triageStep = `job2-triage-${task.taskId}`;
+          const inspectStep = `job2-inspector-${task.taskId}`;
+          const gateStep = `job2-gatekeeper-${task.taskId}`;
           const receipt = await executeTask({ taskId: task.taskId, epochId: runId, dataDirectory,
-            steps: [{ stepId, stepKind: "activity", input: { task }, idempotencyKey: `${runId}:${task.taskId}:job2-triage`,
-              handler: async () => ({ result: await capabilities.job2.triage(task) }) }] });
-          const triage = resultOf(receipt, stepId);
-          const status = receipt.status !== "succeeded" ? "failed" : triage?.status === "triaged" ? "completed" : "rejected";
-          taskResults.push({ taskId: task.taskId, status, triage: triage ?? null, receipt });
+            steps: [
+              { stepId: triageStep, stepKind: "activity", input: { task }, idempotencyKey: `${runId}:${task.taskId}:job2-triage`,
+                handler: async () => ({ result: await capabilities.job2.triage(task) }) },
+              { stepId: inspectStep, stepKind: "activity", input: { taskId: task.taskId },
+                idempotencyKey: `${runId}:${task.taskId}:job2-inspector`,
+                handler: async ({ priorResults }) => {
+                  const triage = priorResults[triageStep];
+                  if (triage?.status !== "triaged") {
+                    return { result: {
+                      status: "reject",
+                      pass: false,
+                      findings: [{
+                        severity: "error",
+                        file: null,
+                        reason: triage?.reason ?? "triage_not_inspectable",
+                      }],
+                    } };
+                  }
+                  if (typeof inspector?.inspectTriage !== "function") {
+                    throw new Error("Job 2 triage Inspector capability unavailable");
+                  }
+                  const inspection = await inspector.inspectTriage(task, triage);
+                  return { result: inspection };
+                } },
+              { stepId: gateStep, stepKind: "activity", input: { taskId: task.taskId },
+                idempotencyKey: `${runId}:${task.taskId}:job2-gatekeeper`,
+                handler: async ({ priorResults }) => {
+                  const triage = priorResults[triageStep];
+                  const inspection = priorResults[inspectStep];
+                  if (typeof gatekeeper?.authorizeTriage !== "function") {
+                    throw new Error("Job 2 triage Gatekeeper capability unavailable");
+                  }
+                  if (inspection?.status !== "pass" || inspection.pass !== true) {
+                    return { result: {
+                      status: "rejected",
+                      decision: null,
+                      reason: "triage_inspector_approval_required",
+                      inspection,
+                    } };
+                  }
+                  return { result: await gatekeeper.authorizeTriage({ task, triage, inspection }) };
+                } },
+            ] });
+          const triage = resultOf(receipt, triageStep);
+          const inspection = resultOf(receipt, inspectStep);
+          const authorization = resultOf(receipt, gateStep);
+          const status = receipt.status !== "succeeded" ? "failed" :
+            authorization?.status === "authorized_advisory" ? "completed" :
+              authorization?.status === "blocked" ? "blocked" : "rejected";
+          taskResults.push({ taskId: task.taskId, status, triage: triage ?? null, inspection: inspection ?? null,
+            gatekeeper: authorization ?? null, receipt });
           events.push({ type: "task_started", taskId: task.taskId });
-          events.push({ type: status === "completed" ? "task_completed" : status === "rejected" ? "task_rejected" : "task_failed",
+          events.push({ type: status === "completed" ? "task_completed" : status === "blocked" ? "task_blocked" :
+            status === "rejected" ? "task_rejected" : "task_failed",
             taskId: task.taskId, status, ...(typeof triage?.reason === "string" ? { reason: triage.reason } : {}),
-            evidence: { triageStatus: triage?.status ?? null } });
+            evidence: { triageStatus: triage?.status ?? null,
+              inspectionStatus: inspection?.status ?? null,
+              gatekeeperStatus: authorization?.status ?? null } });
           if (status !== "completed") return finalize({ status, plan, tasks: taskResults, events });
           continue;
         }

@@ -1,7 +1,8 @@
 const DEFAULT_MAX_FILES = 100;
 const DEFAULT_MAX_DIFF_LINES = 10_000;
 const DEFAULT_MAX_DIFF_BYTES = 1_000_000;
-const TEST_PATH_PATTERN = /(^|\/)(?:test|tests|__tests__)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_PATH_PATTERN =
+  /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:\.(?:test|spec)\.[cm]?[jt]sx?$)/i;
 const PROTECTED_CONFIG_PATTERN = /(^|\/)(?:sonar(?:\.properties|cloud\.properties)?|\.github\/workflows\/[^/]+|\.gitlab-ci\.yml|azure-pipelines\.yml|Jenkinsfile|\.circleci\/config\.yml|\.buildkite\/pipeline\.yml)$/i;
 
 function isRecord(value) {
@@ -79,6 +80,36 @@ function evidencePasses(evidence, requiredTests) {
 export function createInspector(policy) {
   const trusted = validatePolicy(policy);
   return Object.freeze({
+    inspectTriage(task, triage) {
+      const findings = [];
+      if (!isRecord(task) ||
+        typeof task.taskId !== "string" ||
+        task.jobType !== "github_issue_triage" ||
+        typeof task.repository !== "string") {
+        addFinding(findings, null, "invalid_triage_task");
+      }
+      if (!isRecord(triage) ||
+        triage.status !== "triaged" ||
+        !isRecord(triage.issue)) {
+        addFinding(findings, null, "invalid_triage_output");
+      } else {
+        const issue = triage.issue;
+        if (issue.taskId !== task.taskId ||
+          issue.repository !== task.repository ||
+          !Number.isSafeInteger(issue.number) ||
+          issue.number < 1 ||
+          typeof issue.summary !== "string" ||
+          typeof issue.recommendation !== "string") {
+          addFinding(findings, null, "triage_identity_or_evidence_mismatch");
+        }
+      }
+      return {
+        status: findings.length ? "reject" : "pass",
+        pass: findings.length === 0,
+        findings,
+      };
+    },
+
     inspect(proposal, evidence) {
       const findings = [];
       if (!isRecord(proposal) || !Array.isArray(proposal.files)) {

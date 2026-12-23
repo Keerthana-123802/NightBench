@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 import {
   configurationFromEnvironment,
   createProductionBootstrap,
@@ -172,3 +173,18 @@ function validEnvironment() {
     NIGHTBENCH_REQUIRED_CHECKS: "unit",
   };
 }
+
+test("HTML decor and Docker fixtures contain no focus-hiding or root-only regressions", async () => {
+  for (const file of ["index.html", "NightBench-original.html"]) {
+    const html = await readFile(file, "utf8");
+    assert.doesNotMatch(html, /<canvas[^>]*aria-hidden=["']true["']/i);
+  }
+
+  for (const file of [
+    "tests/fixtures/docker/Worker.Dockerfile",
+    "tests/fixtures/docker/DocumentationFixer.Dockerfile",
+  ]) {
+    const dockerfile = await readFile(file, "utf8");
+    assert.match(dockerfile, /^USER nightbench$/m);
+  }
+});

@@ -141,3 +141,28 @@ test("rejects proposals without trusted workspace identity", async () => {
   assert.equal(missingWorkspace.status, "rejected");
   assert.equal(calls.length, 0);
 });
+
+test("authorizes advisory issue triage only after independent Inspector approval", async () => {
+  const calls = [];
+  const inspector = {
+    inspect: async () => passedInspection,
+    inspectTriage: async (task, triage) => {
+      calls.push(["inspectTriage", task, triage]);
+      return triage.issue.number === 4
+        ? passedInspection
+        : { status: "reject", pass: false, findings: [] };
+    },
+  };
+  const gatekeeper = createGatekeeper({ inspector });
+  const task = { taskId: "issue-123", jobType: "github_issue_triage", repository: "acme/app" };
+  const triage = { status: "triaged", issue: { taskId: "issue-123", repository: "acme/app", number: 4, summary: "Bug", recommendation: "Reproduce" } };
+
+  const allowed = await gatekeeper.authorizeTriage({ task, triage }, {});
+  assert.equal(allowed.status, "authorized_advisory");
+
+  const rejected = await gatekeeper.authorizeTriage({
+    task,
+    triage: { status: "triaged", issue: { ...triage.issue, number: 0 } },
+  }, {});
+  assert.equal(rejected.reason, "triage_inspector_approval_required");
+});

@@ -2,7 +2,8 @@ import { createGitWorkspace } from "./git-workspace.js";
 import { createDockerSandbox, runInDockerSandbox } from "./omega-docker-sandbox.js";
 import { createFailingTestFixer } from "../jobs/failing-test-fixer.js";
 
-const TEST_PATH_PATTERN = /(^|\/)(test|tests|__tests__)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_PATH_PATTERN =
+  /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:\.(?:test|spec)\.[cm]?[jt]sx?$)/i;
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

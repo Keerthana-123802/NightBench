@@ -10,12 +10,34 @@ const task = { taskId: "issue-123", jobType: "github_issue_triage", repository: 
   body: "Crash", url: "https://github.com/acme/app/issues/4", type: "bug", priority: "P1", severity: "high",
   summary: "Bug: Crash", recommendation: "Reproduce" };
 function setup({ findWork = async () => ({ status: "ready", tasks: [task] }), triage = async (item) => ({ status: "triaged", issue: item }),
+  inspectorOverride,
+  gatekeeperOverride,
   executeTask = async ({ steps }) => {
-    const { result } = await steps[0].handler();
-    return { status: "succeeded", steps: [{ stepId: steps[0].stepId, result }] };
+    const priorResults = {};
+    const records = [];
+    for (const step of steps) {
+      const { result } = await step.handler({ priorResults });
+      priorResults[step.stepId] = result;
+      records.push({ stepId: step.stepId, result });
+    }
+    return { status: "succeeded", steps: records };
   }, dataDirectory } = {}) {
   return createOrchestrator({ planner: { plan: () => ({ selected: [], rejected: [] }) }, worker: { run: async () => assert.fail() },
-    inspector: { inspect: async () => assert.fail() }, gatekeeper: { submit: async () => assert.fail() },
+    inspector: inspectorOverride ?? {
+      inspect: async () => assert.fail(),
+      inspectTriage: async (selectedTask, selectedTriage) => {
+        assert.equal(selectedTask.taskId, selectedTriage.issue.taskId);
+        return { status: "pass", pass: true, findings: [] };
+      },
+    },
+    gatekeeper: gatekeeperOverride ?? {
+      submit: async () => assert.fail(),
+      authorizeTriage: async ({ task: selectedTask, triage, inspection }) => {
+        assert.equal(selectedTask.taskId, triage.issue.taskId);
+        assert.equal(inspection.pass, true);
+        return { status: "authorized_advisory", decision: "authorized_advisory", reason: "triage_inspector_and_gatekeeper_approved" };
+      },
+    },
     reporter: { generate: async () => ({ summary: { completed: 1 } }) }, executeTask, dataDirectory,
     capabilities: { job2: { findWork, triage } } });
 }
@@ -25,8 +47,14 @@ test("routes Job 2 retrieval and triage through separate durable Omega epochs", 
   const calls = [];
   const orchestrator = setup({ executeTask: async ({ taskId, epochId, steps }) => {
     calls.push({ taskId, epochId, input: steps[0].input, key: steps[0].idempotencyKey });
-    const { result } = await steps[0].handler();
-    return { status: "succeeded", steps: [{ stepId: steps[0].stepId, result }] };
+    const priorResults = {};
+    const records = [];
+    for (const step of steps) {
+      const { result } = await step.handler({ priorResults });
+      priorResults[step.stepId] = result;
+      records.push({ stepId: step.stepId, result });
+    }
+    return { status: "succeeded", steps: records };
   } });
   const result = await orchestrator.run(options);
   assert.equal(result.status, "completed");
@@ -42,8 +70,14 @@ test("replays stored discovery and triage without repeating capabilities", async
   const executeTask = async ({ taskId, epochId, steps }) => {
     const key = `${taskId}:${epochId}`;
     if (records.has(key)) return records.get(key);
-    const result = await steps[0].handler();
-    const receipt = { status: "succeeded", steps: [{ stepId: steps[0].stepId, result: result.result }] };
+    const priorResults = {};
+    const recordsForReceipt = [];
+    for (const step of steps) {
+      const { result } = await step.handler({ priorResults });
+      priorResults[step.stepId] = result;
+      recordsForReceipt.push({ stepId: step.stepId, result });
+    }
+    const receipt = { status: "succeeded", steps: recordsForReceipt };
     records.set(key, receipt);
     return receipt;
   };
@@ -81,4 +115,38 @@ test("duplicate task ids are rejected rather than triaged twice", async () => {
   const result = await setup({ findWork: async () => ({ status: "ready", tasks: [task, task] }) }).run(options);
   assert.equal(result.tasks.length, 1);
   assert.equal(result.plan.rejected.filter((item) => item.reason === "duplicate_task_id").length, 1);
+});
+
+test("Job 2 cannot complete when the Inspector rejects triage", async () => {
+  const result = await setup({
+    inspectorOverride: {
+      inspect: async () => assert.fail(),
+      inspectTriage: async () => ({
+        status: "reject",
+        pass: false,
+        findings: [{ severity: "error", file: null, reason: "triage_evidence_invalid" }],
+      }),
+    },
+  }).run(options);
+
+  assert.equal(result.status, "rejected");
+  assert.equal(result.tasks[0].status, "rejected");
+  assert.equal(result.tasks[0].inspection.status, "reject");
+});
+
+test("Job 2 cannot complete when Gatekeeper blocks advisory authorization", async () => {
+  const result = await setup({
+    gatekeeperOverride: {
+      submit: async () => assert.fail(),
+      authorizeTriage: async () => ({
+        status: "blocked",
+        decision: null,
+        reason: "triage_authorization_blocked",
+      }),
+    },
+  }).run(options);
+
+  assert.equal(result.status, "blocked");
+  assert.equal(result.tasks[0].status, "blocked");
+  assert.equal(result.tasks[0].gatekeeper.reason, "triage_authorization_blocked");
 });
