@@ -351,7 +351,7 @@ export function createGitWorkspace(configuration) {
       ])
     );
 
-    return [...new Set([...tracked, ...untracked])].sort();
+    return [...new Set([...tracked, ...untracked])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   async function requireOwnedWorkspace(workspacePath) {
@@ -438,7 +438,7 @@ export function createGitWorkspace(configuration) {
         }
 
         return {
-          stagedPaths: [...new Set(stagedPaths)].sort(),
+          stagedPaths: [...new Set(stagedPaths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
         };
       }
 
@@ -1029,7 +1029,7 @@ export function createGitWorkspace(configuration) {
 
       return {
         staged: true,
-        stagedPaths: [...new Set(stagedPaths)].sort(),
+        stagedPaths: [...new Set(stagedPaths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       };
     },
 

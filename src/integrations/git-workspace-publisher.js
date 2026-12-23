@@ -53,7 +53,7 @@ function canonical(value) {
     return `[${value.map(canonical).join(",")}]`;
   }
   if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map((key) =>
+    return `{${Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map((key) =>
       `${JSON.stringify(key)}:${canonical(value[key])}`
     ).join(",")}}`;
   }

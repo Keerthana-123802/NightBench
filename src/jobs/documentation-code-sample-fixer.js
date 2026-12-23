@@ -175,7 +175,7 @@ export function createDocumentationCodeSampleFixer(configuration = {}, capabilit
         const result = await capabilities.inspectStagedPaths({ taskId: task.taskId, path: task.path, allowedPaths: [...allowedPaths] });
         if (!isRecord(result) || !Array.isArray(result.stagedPaths)) return { status: "failed", reason: "invalid_staged_path_report" };
         if (result.stagedPaths.some((entry) => typeof entry !== "string" || !within(entry, allowedPaths))) return { status: "rejected", reason: "staged_path_outside_policy" };
-        return result.stagedPaths.includes(task.path) ? { status: "proven", reason: "documentation_change_staged", stagedPaths: [...new Set(result.stagedPaths)].sort() } :
+        return result.stagedPaths.includes(task.path) ? { status: "proven", reason: "documentation_change_staged", stagedPaths: [...new Set(result.stagedPaths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) } :
           { status: "failed", reason: "documentation_change_not_staged" };
       } catch { return { status: "failed", reason: "staged_path_inspection_failed" }; }
     },
