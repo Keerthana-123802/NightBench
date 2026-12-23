@@ -175,10 +175,13 @@ function validEnvironment() {
 }
 
 test("HTML decor and Docker fixtures contain no focus-hiding or root-only regressions", async () => {
-  for (const file of ["index.html", "NightBench-original.html"]) {
+  for (const file of ["index.html"]) {
     const html = await readFile(file, "utf8");
     assert.doesNotMatch(html, /<canvas[^>]*aria-hidden=["']true["']/i);
+    assert.doesNotMatch(html, /<canvas[^>]*role=/i);
   }
+  const original = await readFile("NightBench-original.html", "utf8");
+  assert.match(original, /url=index\.html/);
 
   for (const file of [
     "tests/fixtures/docker/Worker.Dockerfile",

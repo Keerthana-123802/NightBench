@@ -35,14 +35,39 @@ function compareStrings(left, right) {
 
 function markdownLinks(content) {
   const result = [];
-  const withoutCode = content.replace(/^```[\s\S]*?^```[ \t]*$/gm, (block) => block.replace(/[^\n]/g, " "));
-  const expression = /\]\(([^\s)]+)(?:\s+[^)]*)?\)/g;
-  for (const match of withoutCode.matchAll(expression)) {
-    const destination = match[1];
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(destination)) continue;
-    const clean = destination.split(/[?#]/, 1)[0];
-    if (!clean) continue;
-    result.push({ destination, clean, line: content.slice(0, match.index).split("\n").length });
+  const lines = content.split(/\r?\n/);
+  let inFence = false;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    let cursor = 0;
+    while (cursor < line.length) {
+      const marker = line.indexOf("](", cursor);
+      if (marker === -1) break;
+      const close = line.indexOf(")", marker + 2);
+      if (close === -1) break;
+
+      const inside = line.slice(marker + 2, close).trim();
+      const whitespace = inside.search(/\s/);
+      const destination = whitespace === -1 ? inside : inside.slice(0, whitespace);
+      if (destination &&
+        !/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(destination)) {
+        const query = destination.indexOf("?");
+        const fragment = destination.indexOf("#");
+        let end = destination.length;
+        if (query !== -1) end = Math.min(end, query);
+        if (fragment !== -1) end = Math.min(end, fragment);
+        const clean = destination.slice(0, end);
+        if (clean) result.push({ destination, clean, line: index + 1 });
+      }
+      cursor = close + 1;
+    }
   }
   return result;
 }
