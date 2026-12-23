@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createFailingTestFixerRuntime } from "../src/integrations/failing-test-fixer-runtime.js";
+import { createDockerWorkerCapabilities, createFailingTestFixerRuntime } from "../src/integrations/failing-test-fixer-runtime.js";
 import { createDockerSandboxPolicy } from "../src/integrations/omega-docker-sandbox.js";
 
 const execFileAsync = promisify(execFile);
@@ -182,6 +182,28 @@ test("fails closed when Docker is unavailable or a non-Docker sandbox is returne
     const rejected = await unsafe.doWork({ ...failingTask(repositoryPath), taskId: "failing-test-2" });
     assert.equal(rejected.status, "failed");
     assert.equal(rejected.reason, "task_capability_failed");
+  });
+});
+
+test("Worker Docker capabilities reject an empty verification allowance", () => {
+  assert.throws(() => createDockerWorkerCapabilities({
+    ...configuration("/repo", "/worktrees"), dockerImage: "nightbench-worker:stable", testCommands: [],
+  }), /testCommands must be non-empty for Worker validation/);
+});
+
+test("exposes only the owned Worker worktree snapshot to Inspector and detects post-inspection mutation", async () => {
+  await withRepository(async ({ repositoryPath, workspaceRoot }) => {
+    const runtime = createDockerWorkerCapabilities({ ...configuration(repositoryPath, workspaceRoot),
+      dockerImage: "nightbench-worker:stable" }, { execute: async () => ({ exitCode: 0 }) });
+    const workspace = await runtime.prepareWorkspace({ repositoryPath, workspaceRoot, taskId: "worker-snapshot" });
+    const task = { taskId: "worker-snapshot" };
+    await writeFile(path.join(workspace.path, "src", "original.js"), "export const reviewed = true;\\n");
+    const snapshot = await runtime.getStructuredChange({ task, worker: { branch: workspace.branch } });
+    assert.deepEqual(snapshot.files.map((file) => file.path), ["src/original.js"]);
+    assert.equal(await runtime.assertChangeUnchanged({ task, worker: { branch: workspace.branch }, change: snapshot }), true);
+    await writeFile(path.join(workspace.path, "src", "original.js"), "export const changedAfterInspection = true;\\n");
+    await assert.rejects(runtime.assertChangeUnchanged({ task, worker: { branch: workspace.branch }, change: snapshot }),
+      /worktree changed after Inspector snapshot/);
   });
 });
 

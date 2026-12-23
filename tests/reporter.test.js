@@ -23,7 +23,7 @@ test("reports event-backed task counts and verified GitHub, CI, SonarQube eviden
       github: { verified: true, pullRequests: [{ title: "Fix bug", url: "https://github.com/acme/app/pull/12" }] },
       ci: { verified: true, tests: [{ name: "unit", status: "passed" }, { name: "integration", status: "failed" }] },
       sonarqube: { verified: true, status: "FAILED" } });
-    assert.deepEqual(result.summary, { runId: "run-1", status: "finished", attempted: 3, completed: 1, rejected: 1, failed: 1 });
+    assert.deepEqual(result.summary, { runId: "run-1", status: "finished", attempted: 3, completed: 1, rejected: 1, failed: 1, blocked: 0, reason: "" });
     const html = await readFile(result.htmlPath, "utf8");
     const markdown = await readFile(result.markdownPath, "utf8");
     assert.match(html, /github\.com\/acme\/app\/pull\/12/);
@@ -43,6 +43,20 @@ test("marks absent or unverified evidence indeterminate rather than successful",
     assert.match(markdown, /No verified PR links/);
     assert.match(markdown, /no verified CI test evidence/);
     assert.match(markdown, /Indeterminate \(no verified SonarQube evidence\)/);
+  });
+});
+
+test("renders blocked outcomes and task evidence without treating them as success", async () => {
+  await withDirectory(async (directory) => {
+    const result = await createReporter({ outputDirectory: directory }).generate({ run: { id: "blocked-run", status: "blocked", reason: "verification_indeterminate" },
+      events: [{ type: "task_started", taskId: "blocked-task" }, { type: "task_blocked", taskId: "blocked-task", status: "blocked",
+        reason: "checks_unknown", evidence: { workerStatus: "pending_inspection", gatekeeperStatus: "blocked" } }] });
+    assert.deepEqual(result.summary, { runId: "blocked-run", status: "blocked", attempted: 1, completed: 0, rejected: 0, failed: 0,
+      blocked: 1, reason: "verification_indeterminate" });
+    const markdown = await readFile(result.markdownPath, "utf8");
+    assert.match(markdown, /blocked-task: \*\*blocked\*\* — checks_unknown — Evidence:/);
+    assert.match(markdown, /workerStatus/);
+    assert.doesNotMatch(markdown, /Completed:\*\* 1/);
   });
 });
 

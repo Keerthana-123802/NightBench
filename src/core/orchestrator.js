@@ -51,17 +51,36 @@ export function createOrchestrator({
       assertId(runId, "runId");
       const runTaskId = `run-${runId}`;
       assertId(runTaskId, "run task id");
+      const finalize = async ({ status, plan, tasks = [], events = [], reason, receipt } = {}) => {
+        const reportEvents = [...events];
+        for (const rejected of plan?.rejected ?? []) {
+          if (rejected.taskId) reportEvents.push({ type: "task_rejected", taskId: rejected.taskId, status: "rejected",
+            ...(typeof rejected.reason === "string" ? { reason: rejected.reason } : {}) });
+        }
+        if (typeof reason === "string") reportEvents.push({ type: `run_${status}`, status, reason });
+        const reportReceipt = await executeTask({ taskId: runTaskId, epochId: "report", dataDirectory,
+          steps: [{ stepId: "report", stepKind: "activity", input: { runId, runStatus: status, events: reportEvents },
+            idempotencyKey: `${runTaskId}:report`, handler: async () => ({ result: await reporter.generate({
+              run: { id: runId, status, ...(typeof reason === "string" ? { reason } : {}) }, events: reportEvents,
+              github: capabilities.reportEvidence?.github,
+              ci: capabilities.reportEvidence?.ci,
+              sonarqube: capabilities.reportEvidence?.sonarqube,
+            }) }) }] });
+        return { status, runId, ...(typeof reason === "string" ? { reason } : {}), ...(plan ? { plan } : {}), tasks,
+          report: reportReceipt.status === "succeeded" ? resultOf(reportReceipt, "report") : null,
+          ...(receipt ? { receipt } : {}), ...(reportReceipt.status !== "succeeded" ? { reportReceipt } : {}) };
+      };
 
       // Planning itself is an Omega activity, so a restart reuses the same durable plan.
       const plannedReceipt = await executeTask({ taskId: runTaskId, epochId: "plan", dataDirectory,
         steps: [{ stepId: "plan", stepKind: "activity", input: { candidates }, idempotencyKey: `${runTaskId}:plan`,
           handler: async () => ({ result: planner.plan(candidates) }) }] });
       if (plannedReceipt.status !== "succeeded") {
-        return { status: "failed", runId, reason: "planning_failed", receipt: plannedReceipt };
+        return finalize({ status: "failed", reason: "planning_failed", receipt: plannedReceipt });
       }
       const plan = resultOf(plannedReceipt, "plan");
       if (!plan || !Array.isArray(plan.selected) || !Array.isArray(plan.rejected)) {
-        return { status: "failed", runId, reason: "invalid_planner_result", receipt: plannedReceipt };
+        return finalize({ status: "failed", reason: "invalid_planner_result", receipt: plannedReceipt });
       }
       let selected = [...plan.selected];
       if (capabilities.job1) {
@@ -74,9 +93,9 @@ export function createOrchestrator({
             handler: async () => ({ result: await capabilities.job1.findWork() }) }] });
         const discovery = resultOf(discoveredReceipt, "discover-job1");
         if (discoveredReceipt.status !== "succeeded" || !discovery || !["ready", "blocked"].includes(discovery.status)) {
-          return { status: "failed", runId, reason: "job1_discovery_failed", plan, receipt: discoveredReceipt };
+          return finalize({ status: "failed", runId, reason: "job1_discovery_failed", plan, receipt: discoveredReceipt });
         }
-        if (discovery.status === "blocked") return { status: "blocked", runId, reason: discovery.reason, plan, tasks: [], report: null };
+        if (discovery.status === "blocked") return finalize({ status: "blocked", plan, reason: discovery.reason ?? "job1_discovery_blocked", receipt: discoveredReceipt });
         const ids = new Set(selected.map((task) => task.taskId));
         for (const task of discovery.tasks ?? []) {
           if (ids.has(task.taskId)) {
@@ -87,34 +106,99 @@ export function createOrchestrator({
           selected.push(task);
         }
       }
+      if (capabilities.job2) {
+        assertComponent(capabilities.job2, "findWork", "job2");
+        assertComponent(capabilities.job2, "triage", "job2");
+        const discoveryId = `run-${runId}`;
+        const discoveredReceipt = await executeTask({ taskId: discoveryId, epochId: "job2-discovery", dataDirectory,
+          steps: [{ stepId: "discover-job2", stepKind: "activity", input: { runId }, idempotencyKey: `${discoveryId}:job2-discovery`,
+            handler: async () => ({ result: await capabilities.job2.findWork() }) }] });
+        const discovery = resultOf(discoveredReceipt, "discover-job2");
+        if (discoveredReceipt.status !== "succeeded" || !discovery || !["ready", "blocked"].includes(discovery.status) || !Array.isArray(discovery.tasks)) {
+          return finalize({ status: "failed", plan, reason: "job2_discovery_failed", receipt: discoveredReceipt });
+        }
+        if (discovery.status === "blocked") return finalize({ status: "blocked", plan, reason: discovery.reason ?? "job2_discovery_blocked", receipt: discoveredReceipt });
+        const ids = new Set(selected.map((task) => task.taskId));
+        for (const task of discovery.tasks) {
+          if (!task || typeof task.taskId !== "string" || ids.has(task.taskId)) {
+            plan.rejected.push({ taskId: task?.taskId ?? null, reason: "duplicate_task_id" });
+            continue;
+          }
+          ids.add(task.taskId);
+          selected.push(task);
+        }
+      }
+
+      if (capabilities.job3) {
+        assertComponent(capabilities.job3, "findWork", "job3");
+        assertComponent(capabilities.job3, "doWork", "job3");
+        assertComponent(capabilities.job3, "proveStages", "job3");
+        const discoveryId = `run-${runId}`;
+        const discoveredReceipt = await executeTask({ taskId: discoveryId, epochId: "job3-discovery", dataDirectory,
+          steps: [{ stepId: "discover-job3", stepKind: "activity", input: { runId }, idempotencyKey: `${discoveryId}:job3-discovery`,
+            handler: async () => ({ result: await capabilities.job3.findWork() }) }] });
+        const discovery = resultOf(discoveredReceipt, "discover-job3");
+        if (discoveredReceipt.status !== "succeeded" || !discovery || !["ready", "blocked"].includes(discovery.status) || !Array.isArray(discovery.tasks)) {
+          return finalize({ status: "failed", plan, reason: "job3_discovery_failed", receipt: discoveredReceipt });
+        }
+        if (discovery.status === "blocked") return finalize({ status: "blocked", plan, reason: discovery.reason ?? "job3_discovery_blocked", receipt: discoveredReceipt });
+        const ids = new Set(selected.map((task) => task.taskId));
+        for (const task of discovery.tasks) {
+          if (!task || typeof task.taskId !== "string" || ids.has(task.taskId)) {
+            plan.rejected.push({ taskId: task?.taskId ?? null, reason: "duplicate_task_id" });
+            continue;
+          }
+          ids.add(task.taskId);
+          selected.push(task);
+        }
+      }
 
       const taskResults = [];
       const events = [];
       for (const task of selected) {
+        const job2 = task.jobType === "github_issue_triage";
+        if (job2) {
+          const stepId = `job2-${task.taskId}`;
+          const receipt = await executeTask({ taskId: task.taskId, epochId: runId, dataDirectory,
+            steps: [{ stepId, stepKind: "activity", input: { task }, idempotencyKey: `${runId}:${task.taskId}:job2-triage`,
+              handler: async () => ({ result: await capabilities.job2.triage(task) }) }] });
+          const triage = resultOf(receipt, stepId);
+          const status = receipt.status !== "succeeded" ? "failed" : triage?.status === "triaged" ? "completed" : "rejected";
+          taskResults.push({ taskId: task.taskId, status, triage: triage ?? null, receipt });
+          events.push({ type: "task_started", taskId: task.taskId });
+          events.push({ type: status === "completed" ? "task_completed" : status === "rejected" ? "task_rejected" : "task_failed",
+            taskId: task.taskId, status, ...(typeof triage?.reason === "string" ? { reason: triage.reason } : {}),
+            evidence: { triageStatus: triage?.status ?? null } });
+          if (status !== "completed") return finalize({ status, plan, tasks: taskResults, events });
+          continue;
+        }
         const job1 = task.jobType === "failing_test_fixer";
-        const workerStep = `${job1 ? "job1" : "worker"}-${task.taskId}`;
+        const job3 = task.jobType === "documentation_code_sample_fixer";
+        const specializedJob = job1 || job3;
+        const jobCapability = job1 ? capabilities.job1 : job3 ? capabilities.job3 : null;
+        const workerStep = `${job1 ? "job1" : job3 ? "job3" : "worker"}-${task.taskId}`;
         const inspectStep = `inspector-${task.taskId}`;
         const gateStep = `gatekeeper-${task.taskId}`;
         const receipt = await executeTask({ taskId: task.taskId, epochId: runId, dataDirectory,
           steps: [
             { stepId: workerStep, stepKind: "activity", input: { task }, idempotencyKey: `${runId}:${task.taskId}:${job1 ? "job1" : "worker"}`,
-              handler: async () => ({ result: job1 ? await capabilities.job1.doWork(task) : await worker.run(task) }) },
+              handler: async () => ({ result: specializedJob ? await jobCapability.doWork(task) : await worker.run(task) }) },
             { stepId: inspectStep, stepKind: "activity", input: { taskId: task.taskId },
               idempotencyKey: `${runId}:${task.taskId}:inspector`, handler: async ({ priorResults }) => {
                 const worked = priorResults[workerStep];
-                const ready = job1 ? worked?.status === "staged" : worked?.status === "pending_inspection";
-                if (!ready) throw new Error(`${job1 ? "Job 1" : "Worker"} did not complete task ${task.taskId}: ${worked?.reason ?? "unknown"}`);
-                if (job1) {
-                  const proof = await capabilities.job1.proveStages(task);
-                  if (proof?.status !== "proven") throw new Error(`Job 1 staged change proof failed: ${proof?.reason ?? "unknown"}`);
+                const ready = specializedJob ? worked?.status === "staged" : worked?.status === "pending_inspection";
+                if (!ready) throw new Error(`${job1 ? "Job 1" : job3 ? "Job 3" : "Worker"} did not complete task ${task.taskId}: ${worked?.reason ?? "unknown"}`);
+                if (specializedJob) {
+                  const proof = await jobCapability.proveStages(task);
+                  if (proof?.status !== "proven") throw new Error(`${job1 ? "Job 1" : "Job 3"} staged change proof failed: ${proof?.reason ?? "unknown"}`);
                 }
-                const change = job1 ? await capabilities.job1.getStructuredChange(task, worked) :
+                const change = specializedJob ? await jobCapability.getStructuredChange(task, worked) :
                   await capabilities.getStructuredChange?.({ task, worker: worked });
                 if (!change || !Array.isArray(change.files)) throw new Error("structured change capability unavailable");
-                if (job1 && (!Number.isSafeInteger(capabilities.job1.maxChangedFiles) || capabilities.job1.maxChangedFiles < 1)) {
-                  throw new Error("Job 1 changed-file limit is unavailable");
+                if (specializedJob && (!Number.isSafeInteger(jobCapability.maxChangedFiles) || jobCapability.maxChangedFiles < 1)) {
+                  throw new Error(`${job1 ? "Job 1" : "Job 3"} changed-file limit is unavailable`);
                 }
-                if (job1 && change.files.length > capabilities.job1.maxChangedFiles) {
+                if (specializedJob && change.files.length > jobCapability.maxChangedFiles) {
                   return { result: { status: "reject", pass: false, findings: [{ severity: "error", file: null,
                     reason: "changed_file_limit_exceeded" }] } };
                 }
@@ -123,7 +207,8 @@ export function createOrchestrator({
                   name: item.executable, status: item.status, exitCode: item.exitCode,
                 })) };
                 const inspection = await inspector.inspect(immutableChange, evidence);
-                return { result: { ...inspection, ...(job1 ? { job1Change: immutableChange } : {}) } };
+                return { result: { ...inspection, ...(job1 ? { job1Change: immutableChange } : {}),
+                  ...(!specializedJob ? { workerChange: immutableChange } : {}) } };
               } },
             { stepId: gateStep, stepKind: "activity", input: { taskId: task.taskId, baseBranch, title, body },
               idempotencyKey: `${runId}:${task.taskId}:gatekeeper`, handler: async ({ priorResults }) => {
@@ -132,16 +217,27 @@ export function createOrchestrator({
                   throw new Error(`Inspector rejected task ${task.taskId}`);
                 }
                 const worked = priorResults[workerStep];
-                if (job1) {
-                  const proof = await capabilities.job1.proveStages(task);
-                  if (proof?.status !== "proven") throw new Error(`Job 1 staged change proof failed: ${proof?.reason ?? "unknown"}`);
+                if (specializedJob) {
+                  const proof = await jobCapability.proveStages(task);
+                  if (proof?.status !== "proven") throw new Error(`${job1 ? "Job 1" : "Job 3"} staged change proof failed: ${proof?.reason ?? "unknown"}`);
                 }
-                const change = job1 ? inspection.job1Change : await capabilities.getStructuredChange({ task, worker: worked });
-                if (job1) {
-                  if (typeof capabilities.job1.assertChangeUnchanged !== "function") throw new Error("Job 1 snapshot verification capability unavailable");
-                  await capabilities.job1.assertChangeUnchanged(task, worked, change);
+                const change = job1 ? inspection.job1Change : job3 ? await jobCapability.getStructuredChange(task, worked) : inspection.workerChange;
+                if (specializedJob) {
+                  if (typeof jobCapability.assertChangeUnchanged !== "function") throw new Error(`${job1 ? "Job 1" : "Job 3"} snapshot verification capability unavailable`);
+                  await jobCapability.assertChangeUnchanged(task, worked, change);
+                } else if (typeof capabilities.assertChangeUnchanged === "function") {
+                  await capabilities.assertChangeUnchanged({ task, worker: worked, change });
                 }
-                const proposal = { repository: task.repository ?? task.repositoryPath, branch: worked.branch, baseBranch, title, body, change };
+                const proposal = {
+  taskId: task.taskId,
+  workspacePath: worked.workspacePath,
+  repository: task.repository ?? task.repositoryPath,
+  branch: worked.branch,
+  baseBranch,
+  title,
+  body,
+  change,
+};
                 return { result: await gatekeeper.submit(proposal, { tests: (worked.tests ?? []).map((item) => ({
                   name: item.executable, status: item.status, exitCode: item.exitCode,
                 })) }) };
@@ -154,35 +250,34 @@ export function createOrchestrator({
           receipt.status !== "succeeded" ? "failed" : gate?.status === "approved_for_human_review" ? "completed" :
             gate?.status === "rejected" ? "rejected" : gate?.status === "blocked" ? "blocked" : "failed";
         let cleanup = null;
-        if (job1 && status === "failed" && worked?.workspacePath && typeof capabilities.job1.cleanupWorkspace === "function") {
+        if (specializedJob && status === "failed" && worked?.workspacePath && typeof jobCapability.cleanupWorkspace === "function") {
           try {
-            cleanup = await capabilities.job1.cleanupWorkspace({ workspacePath: worked.workspacePath });
+            cleanup = await jobCapability.cleanupWorkspace({ workspacePath: worked.workspacePath });
           } catch {
             cleanup = { status: "retained", path: worked.workspacePath, reason: "cleanup_refused_to_discard_work" };
           }
         }
         taskResults.push({ taskId: task.taskId, status, worker: worked ?? null, inspection: inspection ?? null,
-          gatekeeper: gate ?? null, ...(job1 ? { workspacePath: worked?.workspacePath ?? null, cleanup } : {}), receipt });
+          gatekeeper: gate ?? null, ...(specializedJob ? { workspacePath: worked?.workspacePath ?? null, cleanup } : {}), receipt });
         events.push({ type: "task_started", taskId: task.taskId });
-        events.push({ type: status === "completed" ? "task_completed" : status === "rejected" ? "task_rejected" : "task_failed",
-          taskId: task.taskId, status, reason: gate?.reason ?? inspection?.findings?.[0]?.reason ?? worked?.reason });
-        if (status !== "completed") return { status, runId, plan, tasks: taskResults, report: null };
+        const reason = gate?.reason ?? inspection?.findings?.[0]?.reason ?? worked?.reason;
+        events.push({ type: status === "completed" ? "task_completed" : status === "rejected" ? "task_rejected" :
+          status === "blocked" ? "task_blocked" : "task_failed", taskId: task.taskId, status,
+          ...(typeof reason === "string" ? { reason } : {}),
+          evidence: { workerStatus: typeof worked?.status === "string" ? worked.status : null,
+            inspectionStatus: typeof inspection?.status === "string" ? inspection.status : null,
+            gatekeeperStatus: typeof gate?.status === "string" ? gate.status : null,
+            tests: (worked?.tests ?? []).map((item) => ({
+              ...(typeof item.executable === "string" ? { name: item.executable } : {}),
+              ...(typeof item.status === "string" ? { status: item.status } : {}),
+              ...(Number.isSafeInteger(item.exitCode) ? { exitCode: item.exitCode } : {}),
+            })),
+            findings: Array.isArray(inspection?.findings) ? inspection.findings.map((finding) =>
+              typeof finding?.reason === "string" ? finding.reason : "finding recorded") : [] } });
+        if (status !== "completed") return finalize({ status, plan, tasks: taskResults, events });
       }
 
-      for (const rejected of plan.rejected) {
-        if (rejected.taskId) events.push({ type: "task_rejected", taskId: rejected.taskId, status: "rejected", reason: rejected.reason });
-      }
-      const runStatus = "completed";
-      const reportReceipt = await executeTask({ taskId: runTaskId, epochId: "report", dataDirectory,
-        steps: [{ stepId: "report", stepKind: "activity", input: { runId, runStatus, events },
-          idempotencyKey: `${runTaskId}:report`, handler: async () => ({ result: await reporter.generate({
-            run: { id: runId, status: runStatus }, events,
-            github: capabilities.reportEvidence?.github,
-            ci: capabilities.reportEvidence?.ci,
-            sonarqube: capabilities.reportEvidence?.sonarqube,
-          }) }) }] });
-      if (reportReceipt.status !== "succeeded") return { status: "failed", runId, plan, tasks: taskResults, report: null, receipt: reportReceipt };
-      return { status: runStatus, runId, plan, tasks: taskResults, report: resultOf(reportReceipt, "report") };
+      return finalize({ status: "completed", plan, tasks: taskResults, events });
     },
   });
 }
@@ -198,7 +293,13 @@ export function createNightBenchOrchestrator({
   const capabilities = options.capabilities ?? {};
   const workerCapabilities = capabilities.worker ?? createDockerWorkerCapabilities(workerConfiguration);
   const inspector = createInspector(inspectorPolicy);
-  return createOrchestrator({ ...options,
+  const composedCapabilities = { ...capabilities,
+    ...(typeof capabilities.getStructuredChange === "function" || typeof workerCapabilities.getStructuredChange !== "function"
+      ? {} : { getStructuredChange: workerCapabilities.getStructuredChange }),
+    ...(typeof capabilities.assertChangeUnchanged === "function" || typeof workerCapabilities.assertChangeUnchanged !== "function"
+      ? {} : { assertChangeUnchanged: workerCapabilities.assertChangeUnchanged }),
+  };
+  return createOrchestrator({ ...options, capabilities: composedCapabilities,
     planner: createPlanner(plannerConfiguration),
     worker: createWorker(workerConfiguration, workerCapabilities),
     inspector,

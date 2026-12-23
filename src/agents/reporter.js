@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
-const RESULT_LABELS = ["attempted", "completed", "rejected", "failed"];
+const RESULT_LABELS = ["attempted", "completed", "rejected", "failed", "blocked"];
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -17,7 +17,26 @@ function eventKind(event) {
   return String(event.type ?? event.event ?? event.kind ?? "").toLowerCase().replace(/[.\s-]+/g, "_");
 }
 
-function buildSummary(run, events) {
+function taskOutcomes(events) {
+  const outcomes = new Map();
+  for (const event of events) {
+    if (!isRecord(event)) continue;
+    const kind = eventKind(event);
+    const taskId = typeof event.taskId === "string" ? event.taskId : null;
+    if (!taskId) continue;
+    const task = outcomes.get(taskId) ?? { id: taskId, status: "attempted", reason: null, evidence: null };
+    if (event.status === "completed" || ["task_completed", "completed", "succeeded"].includes(kind)) task.status = "completed";
+    else if (event.status === "rejected" || ["task_rejected", "rejected"].includes(kind)) task.status = "rejected";
+    else if (event.status === "blocked" || ["task_blocked", "blocked"].includes(kind)) task.status = "blocked";
+    else if (event.status === "failed" || ["task_failed", "failed", "crashed"].includes(kind)) task.status = "failed";
+    if (typeof event.reason === "string") task.reason = event.reason;
+    if (event.evidence !== undefined) task.evidence = event.evidence;
+    outcomes.set(taskId, task);
+  }
+  return [...outcomes.values()];
+}
+
+function buildSummary(run, events, tasks) {
   const taskEvents = new Map();
   for (const event of events) {
     if (!isRecord(event)) continue;
@@ -39,6 +58,7 @@ function buildSummary(run, events) {
     if (["task_failed", "failed", "crashed"].includes(kind) || event.status === "failed") {
       task.attempted = true; task.failed = true;
     }
+    if (["task_blocked", "blocked"].includes(kind) || event.status === "blocked") task.attempted = true;
   }
   return {
     runId: text(run?.id ?? run?.runId),
@@ -47,6 +67,8 @@ function buildSummary(run, events) {
     completed: [...taskEvents.values()].filter((task) => task.completed).length,
     rejected: [...taskEvents.values()].filter((task) => task.rejected).length,
     failed: [...taskEvents.values()].filter((task) => task.failed).length,
+    blocked: tasks.filter((task) => task.status === "blocked").length,
+    reason: text(run?.reason, ""),
   };
 }
 
@@ -86,7 +108,9 @@ function escapeHtml(value) {
 
 function renderMarkdown(report) {
   const lines = ["# NightBench run report", "", `- **Run:** ${report.summary.runId}`, `- **Status:** ${report.summary.status}`, "",
+    ...(report.summary.reason ? [`- **Run reason:** ${report.summary.reason}`, ""] : []),
     "## Tasks", "", ...RESULT_LABELS.map((label) => `- **${label[0].toUpperCase()}${label.slice(1)}:** ${report.summary[label]}`), "",
+    "### Task outcomes", "", ...(report.tasks.length ? report.tasks.map((task) => `- ${task.id}: **${task.status}**${task.reason ? ` — ${task.reason}` : ""}${task.evidence ? ` — Evidence: ${JSON.stringify(task.evidence)}` : ""}`) : ["No task outcomes recorded."]), "",
     "## Pull requests", "", ...(report.pullRequests.length ? report.pullRequests.map((pr) => `- [${pr.title}](${pr.url})`) : ["No verified PR links available."]),
     "", "## Test results", "", ...(report.tests.length ? report.tests.map((item) => `- ${item.name}: **${item.status}**${item.detail ? ` — ${item.detail}` : ""}`) : ["Indeterminate: no verified CI test evidence."]),
     "", `## SonarQube quality gate`, "", report.qualityGate, "", "## Retry history", "", ...(report.retries.length ? report.retries.map((item) => `- ${item.task}: ${item.detail}`) : ["No retry events recorded."]),
@@ -101,7 +125,7 @@ function renderHtml(report) {
   const prItems = report.pullRequests.map((pr) => `<li><a href="${escapeHtml(pr.url)}">${escapeHtml(pr.title)}</a></li>`);
   const tests = (report.tests ?? []).map((item) => `${escapeHtml(item.name)}: ${escapeHtml(item.status)}${item.detail ? ` — ${escapeHtml(item.detail)}` : ""}`);
   const descriptions = (items, prefix = "") => items.map((item) => `${prefix}${item.task}: ${item.detail}`);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NightBench run report</title><style>body{font:16px system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#20242a}h1,h2{color:#16324f}table{border-collapse:collapse}th,td{padding:.45rem .8rem;border:1px solid #bbb;text-align:left}</style></head><body><h1>NightBench run report</h1><p><strong>Run:</strong> ${escapeHtml(report.summary.runId)}<br><strong>Status:</strong> ${escapeHtml(report.summary.status)}</p><h2>Tasks</h2><table><thead><tr><th>Attempted</th><th>Completed</th><th>Rejected</th><th>Failed</th></tr></thead><tbody><tr>${RESULT_LABELS.map((label) => `<td>${report.summary[label]}</td>`).join("")}</tr></tbody></table><h2>Pull requests</h2>${prItems.length ? `<ul>${prItems.join("")}</ul>` : "<p>No verified PR links available.</p>"}<h2>Test results</h2>${list(tests, "Indeterminate: no verified CI test evidence.")}<h2>SonarQube quality gate</h2><p>${escapeHtml(report.qualityGate)}</p><h2>Retry history</h2>${list(descriptions(report.retries), "No retry events recorded.")}<h2>Crashes and resumes</h2>${list([...descriptions(report.crashes, "Crash — "), ...descriptions(report.resumes, "Resume — ")], "No crash or resume events recorded.")}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NightBench run report</title><style>body{font:16px system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#20242a}h1,h2{color:#16324f}table{border-collapse:collapse}th,td{padding:.45rem .8rem;border:1px solid #bbb;text-align:left}</style></head><body><h1>NightBench run report</h1><p><strong>Run:</strong> ${escapeHtml(report.summary.runId)}<br><strong>Status:</strong> ${escapeHtml(report.summary.status)}</p><h2>Tasks</h2><table><thead><tr>${RESULT_LABELS.map((label) => `<th>${escapeHtml(label[0].toUpperCase() + label.slice(1))}</th>`).join("")}</tr></thead><tbody><tr>${RESULT_LABELS.map((label) => `<td>${report.summary[label]}</td>`).join("")}</tr></tbody></table><h3>Task outcomes</h3>${list(report.tasks.map((task) => `${task.id}: ${task.status}${task.reason ? ` — ${task.reason}` : ""}${task.evidence ? ` — Evidence: ${JSON.stringify(task.evidence)}` : ""}`), "No task outcomes recorded.")}<h2>Pull requests</h2>${prItems.length ? `<ul>${prItems.join("")}</ul>` : "<p>No verified PR links available.</p>"}<h2>Test results</h2>${list(tests, "Indeterminate: no verified CI test evidence.")}<h2>SonarQube quality gate</h2><p>${escapeHtml(report.qualityGate)}</p><h2>Retry history</h2>${list(descriptions(report.retries), "No retry events recorded.")}<h2>Crashes and resumes</h2>${list([...descriptions(report.crashes, "Crash — "), ...descriptions(report.resumes, "Resume — ")], "No crash or resume events recorded.")}</body></html>`;
 }
 
 async function ensureSafeDirectory(directory) {
@@ -143,7 +167,8 @@ export function createReporter({ outputDirectory = path.join(os.homedir(), ".nig
       const retries = history(events, ["retry", "task_retry", "retry_attempted"]);
       const crashes = history(events, ["crash", "run_crashed", "task_failed"]);
       const resumes = history(events, ["resume", "run_resumed"]);
-      const report = { summary: buildSummary(run, events), pullRequests: verifiedPullRequests(github), tests: verifiedCi(ci) ?? [],
+      const tasks = taskOutcomes(events);
+      const report = { summary: buildSummary(run, events, tasks), tasks, pullRequests: verifiedPullRequests(github), tests: verifiedCi(ci) ?? [],
         qualityGate: gateStatus(sonarqube), retries, crashes, resumes };
       const html = renderHtml(report);
       const markdown = renderMarkdown(report);
